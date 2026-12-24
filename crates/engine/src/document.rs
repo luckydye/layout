@@ -3,6 +3,7 @@
 use crate::constraint::{Axis, Constraint, NodeId};
 use crate::variables::{Property, Variable, VariableId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -305,6 +306,42 @@ impl Document {
         self.elements.insert(id, Arc::new(Element { parent: None, children: vec![], ..element }));
         self.attach(id, parent, None);
         id
+    }
+
+    /// Copies an element of `source` and its descendants to the end of `parent`. `copies` receives the new
+    /// id of each. Links to variables that do not exist here are dropped.
+    pub fn copy_tree(
+        &mut self,
+        source: &Document,
+        id: NodeId,
+        parent: Option<NodeId>,
+        copies: &mut BTreeMap<NodeId, NodeId>,
+    ) -> NodeId {
+        let mut element = source.element(id).clone();
+        for (property, linked) in std::mem::take(&mut element.links) {
+            let original = &source.variables[&linked];
+            // Another document can use the same id for something else.
+            let is_same = |variable: &&Variable| {
+                variable.name == original.name && discriminant(&variable.value) == discriminant(&original.value)
+            };
+            if let Some(variable) = self.variables.get(&linked).filter(is_same) {
+                element.set_property(property, variable.value);
+                element.links.insert(property, linked);
+            }
+        }
+        let copy = self.add(parent, element);
+        copies.insert(id, copy);
+        for child in &source.element(id).children {
+            self.copy_tree(source, *child, Some(copy), copies);
+        }
+        copy
+    }
+
+    /// Repeats the constraints of `source` that are only between copied elements.
+    pub fn copy_constraints(&mut self, source: &Document, copies: &BTreeMap<NodeId, NodeId>) {
+        let is_copied = |c: &&Constraint| c.rule.nodes().iter().all(|node| copies.contains_key(node));
+        let copied = source.constraints.iter().filter(is_copied);
+        self.constraints.extend(copied.map(|c| Constraint { rule: c.rule.with_nodes(|node| copies[&node]), ..*c }));
     }
 
     pub fn siblings(&self, parent: Option<NodeId>) -> &[NodeId] {

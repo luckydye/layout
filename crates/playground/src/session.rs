@@ -14,13 +14,15 @@ use layout_engine::scenes::{SAND, scenes};
 use layout_engine::variables::{Property, Value, Variable, VariableId};
 use layout_gpu::renderer::{Camera, Picture, RenderPipelines, Scene};
 use layout_gpu::solver::{GpuSolver, Pipelines, Report};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub const FRAME_TIME: f64 = 1.0 / 60.0;
 /// Violations below this are invisible.
 pub const VISIBLE: f64 = 0.25;
+/// Distance of a copy from its original, or from the corner of its new container.
+pub const COPY_OFFSET: f64 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -88,6 +90,27 @@ pub struct SpacingZone {
     pub sign: f64,
 }
 
+/// Copied elements, as they were at that moment.
+#[derive(Clone, Debug)]
+pub struct Clipping {
+    /// Nothing in it binds the copied elements to others.
+    pub document: Document,
+    /// The outermost copied elements in tree order, and where they were on the canvas.
+    pub rects: Vec<(NodeId, [f64; 4])>,
+    /// Around all of them.
+    pub bounds: [f64; 4],
+    /// Whether another scene was opened since, where the same ids are other elements.
+    pub is_foreign: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Clipboard {
+    pub clipping: Clipping,
+    pub paste_count: usize,
+    /// The originals and what was pasted so far. Pasting goes beside these instead of inside.
+    pub instances: Vec<NodeId>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     LoadScene(usize),
@@ -95,6 +118,10 @@ pub enum Command {
     Replace(NodeId, Box<Element>),
     Add,
     Delete,
+    Copy,
+    /// Into the selected element, or beside it if it is a text or one of the copies.
+    Paste,
+    Duplicate,
     MoveTo(NodeId, Slot),
     /// Like `MoveTo`, with the top left corner at this place on the canvas.
     DropAt(NodeId, Slot, [f64; 2]),
@@ -145,6 +172,7 @@ pub struct Session {
     /// Edits made during one pointer press are undone together.
     pub last_press: Option<f64>,
     pub selection: Vec<NodeId>,
+    pub clipboard: Option<Clipboard>,
     pub backend: Backend,
     pub is_animated: bool,
     pub is_moving: bool,
@@ -181,6 +209,7 @@ impl Session {
             redo: vec![],
             last_press: None,
             selection: vec![],
+            clipboard: None,
             backend: Backend::Gpu,
             is_animated: false,
             is_moving: false,
@@ -212,6 +241,7 @@ impl Session {
                 continue;
             }
             let before = self.document.clone();
+            let selection = self.selection.clone();
             let is_history = matches!(command, Command::Undo | Command::Redo);
             let is_new_scene = matches!(command, Command::LoadScene(_));
             self.apply(command);
@@ -225,6 +255,7 @@ impl Session {
             if let Err(reason) = check(&self.document) {
                 self.refusal = Some(reason);
                 self.document = before;
+                self.selection = selection;
                 continue;
             }
             self.refusal = None;
@@ -298,6 +329,10 @@ impl Session {
                 self.scene_index = index;
                 self.document = scenes().swap_remove(index).1;
                 self.selection.clear();
+                if let Some(clipboard) = &mut self.clipboard {
+                    clipboard.clipping.is_foreign = true;
+                    clipboard.instances.clear();
+                }
             }
             Command::Select { id: None, extend } => {
                 if !extend {
@@ -324,6 +359,24 @@ impl Session {
                         self.document.remove(id);
                     }
                 }
+            }
+            Command::Copy => {
+                let clipping = self.clip();
+                self.clipboard = Some(Clipboard { clipping, paste_count: 0, instances: self.selection.clone() });
+            }
+            Command::Paste => {
+                let Some(mut clipboard) = self.clipboard.take() else { return };
+                clipboard.paste_count += 1;
+                let slot = self.paste_slot(&clipboard);
+                let slots = vec![slot; clipboard.clipping.rects.len()];
+                self.insert(&clipboard.clipping, &slots, COPY_OFFSET * clipboard.paste_count as f64);
+                clipboard.instances.extend(&self.selection);
+                self.clipboard = Some(clipboard);
+            }
+            Command::Duplicate => {
+                let clipping = self.clip();
+                let slots: Vec<Slot> = clipping.rects.iter().map(|(id, _)| self.slot_after_selected(*id)).collect();
+                self.insert(&clipping, &slots, COPY_OFFSET);
             }
             Command::MoveTo(id, slot) => self.move_to(id, slot, [self.rect(id)[0], self.rect(id)[1]]),
             Command::DropAt(id, slot, corner) => {
@@ -407,32 +460,97 @@ impl Session {
         self.selection = vec![self.document.add(parent, element)];
     }
 
+    /// Copies the selection out of the document.
+    pub fn clip(&self) -> Clipping {
+        let ids = outermost(&self.document, &self.document.roots, &self.selection);
+        let copied: HashSet<NodeId> = ids.iter().flat_map(|id| self.document.subtree(*id)).collect();
+        let constrained: BTreeSet<NodeId> =
+            self.document.constraints.iter().flat_map(|constraint| constraint.rule.nodes()).collect();
+        let mut document = self.document.clone();
+        for id in constrained.into_iter().filter(|id| copied.contains(id)) {
+            self.unbind(&mut document, id, |node| !copied.contains(node));
+        }
+        let rects = ids.iter().map(|id| (*id, self.rect(*id))).collect();
+        Clipping { document, rects, bounds: self.bounds(&ids), is_foreign: false }
+    }
+
+    pub fn paste_slot(&self, clipboard: &Clipboard) -> Slot {
+        let Some(id) = self.selection.last().copied() else { return Slot { parent: None, before: None } };
+        if self.document.element(id).text.is_some() || clipboard.instances.contains(&id) {
+            self.slot_after_selected(id)
+        } else {
+            Slot { parent: Some(id), before: None }
+        }
+    }
+
+    /// The slot behind the last selected sibling of `id`, which is selected itself.
+    pub fn slot_after_selected(&self, id: NodeId) -> Slot {
+        let parent = self.document.element(id).parent;
+        let siblings = self.document.siblings(parent);
+        let last = siblings.iter().rposition(|sibling| self.selection.contains(sibling)).expect("`id` is selected");
+        Slot { parent, before: siblings.get(last + 1).copied() }
+    }
+
+    /// Adds and selects copies, with a slot for each of the outermost elements.
+    pub fn insert(&mut self, clipping: &Clipping, slots: &[Slot], offset: f64) {
+        let mut source = clipping.document.clone();
+        let mut copies = BTreeMap::new();
+        self.selection.clear();
+        for ((id, rect), slot) in clipping.rects.iter().zip(slots) {
+            let mut element = clipping.document.element(*id).clone();
+            if element.parent == slot.parent && !clipping.is_foreign {
+                element.position = element.position.map(|position| position + offset);
+                element.hold = element.hold.map(|hold| hold.moved(offset));
+                element.cell = None;
+            } else {
+                let origin = slot.parent.map_or(clipping.bounds, |parent| self.rect(parent));
+                let corner = [0, 1].map(|axis| origin[axis] + rect[axis] - clipping.bounds[axis] + offset);
+                element = self.rehomed(&clipping.document, *id, *rect, slot.parent, corner);
+            }
+            *source.element_mut(*id) = element;
+            let copy = self.document.copy_tree(&source, *id, slot.parent, &mut copies);
+            self.document.reparent(copy, slot.parent, slot.before);
+            self.selection.push(copy);
+        }
+        self.document.copy_constraints(&source, &copies);
+    }
+
     /// Removes the constraints that hold `id` to its parent and to what is inside it, so that it can be
     /// put elsewhere. What they decided so far becomes its own size and position.
     pub fn release(&mut self, id: NodeId) {
         let Some(parent) = self.document.element(id).parent else { return };
         let own = self.document.subtree(id);
-        let left_behind: Vec<NodeId> =
-            self.document.subtree(parent).into_iter().filter(|node| !own.contains(node)).collect();
-        let count = self.document.constraints.len();
-        self.document.constraints.retain(|constraint| {
+        let family = self.document.subtree(parent);
+        let mut document = self.document.clone();
+        self.unbind(&mut document, id, |node| family.contains(node) && !own.contains(node));
+        self.document = document;
+    }
+
+    /// Removes the constraints between `id` and elements that are left behind from `document`, a copy of
+    /// the solved one.
+    pub fn unbind(&self, document: &mut Document, id: NodeId, is_left_behind: impl Fn(&NodeId) -> bool) {
+        let count = document.constraints.len();
+        document.constraints.retain(|constraint| {
             let nodes = constraint.rule.nodes();
-            !nodes.contains(&id) || !nodes.iter().any(|node| left_behind.contains(node))
+            !nodes.contains(&id) || !nodes.iter().any(&is_left_behind)
         });
-        if self.document.constraints.len() == count {
+        if document.constraints.len() == count {
             return;
         }
+        let rect = self.rect(id);
+        let origin = document.element(id).parent.map_or([0.0; 4], |parent| self.rect(parent));
+        document.element_mut(id).position = [0, 1].map(|axis| (rect[axis] - origin[axis]).round());
         for axis in Axis::BOTH {
-            let follows_ratio = self.document.constraints.iter().any(|constraint| {
+            let follows_ratio = document.constraints.iter().any(|constraint| {
                 matches!(constraint.rule, Rule::Proportion { a, .. } if a == (id, axis))
             });
             let size = self.extent(id, axis).round();
-            let extent = &mut self.document.element_mut(id).size[axis as usize];
+            let extent = &mut document.element_mut(id).size[axis as usize];
             if extent.preferred == Preferred::Any && !follows_ratio {
                 extent.preferred = Preferred::Px(size.clamp(extent.min, extent.max));
             }
         }
-        let material = &mut self.document.element_mut(id).material;
+        let material = &mut document.element_mut(id).material;
         if material.stiffness == 0.0 {
             material.stiffness = Material::RIGID.stiffness;
         }
@@ -451,9 +569,22 @@ impl Session {
             self.document.reparent(id, parent, before);
             return;
         }
+        let element = self.rehomed(&self.document, id, self.rect(id), parent, corner);
+        *self.document.element_mut(id) = element;
+        self.document.reparent(id, parent, before);
+    }
+
+    /// The element `id` of `source`, which gave it `rect`, adapted to another `parent` in this document.
+    pub fn rehomed(
+        &self,
+        source: &Document,
+        id: NodeId,
+        rect: [f64; 4],
+        parent: Option<NodeId>,
+        corner: [f64; 2],
+    ) -> Element {
         let origin = parent.map_or([0.0; 4], |parent| self.rect(parent));
-        let rect = self.rect(id);
-        let mut element = self.document.element(id).clone();
+        let mut element = source.element(id).clone();
         element.position = [corner[0] - origin[0], corner[1] - origin[1]];
         element.cell = None;
         element.hold = [Hold::Position; 2];
@@ -464,14 +595,13 @@ impl Session {
                 let extent = &mut element.size[axis as usize];
                 let is_stretched = extent.preferred == Preferred::Content
                     && !is_text_height
-                    && is_filled(&self.document, self.document.element(id), axis);
+                    && is_filled(source, source.element(id), axis);
                 if is_stretched {
                     extent.preferred = Preferred::Px((rect[axis as usize + 2] - rect[axis as usize]).round());
                 }
             }
         }
-        *self.document.element_mut(id) = element;
-        self.document.reparent(id, parent, before);
+        element
     }
 
     pub fn connection_rules(&self, connection: Connection) -> Vec<Rule> {
@@ -1047,6 +1177,14 @@ impl Session {
             Rule::Separate { a, b, gap } => format!("{} apart from {} by {gap:.0}", self.name(a), self.name(b)),
         }
     }
+}
+
+/// The elements of `picked` that are not inside another one, in tree order. Looks at `ids` and below.
+pub fn outermost(document: &Document, ids: &[NodeId], picked: &[NodeId]) -> Vec<NodeId> {
+    let find = |id: &NodeId| {
+        if picked.contains(id) { vec![*id] } else { outermost(document, &document.element(*id).children, picked) }
+    };
+    ids.iter().flat_map(find).collect()
 }
 
 pub fn contains([left, top, right, bottom]: [f64; 4], [x, y]: [f64; 2]) -> bool {

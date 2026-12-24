@@ -265,6 +265,8 @@ pub fn menu(ui: &mut Ui, session: &Session, stage: &mut Stage, commands: &mut Ve
         "Drag out of or into a container",
         "Cmd while dragging: innermost element",
         "Shift-click: select several",
+        "Cmd C, Cmd V: copy, paste",
+        "Cmd D: duplicate",
         "Delete: remove the selection",
         "Click the size to type one",
     ] {

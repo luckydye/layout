@@ -7,7 +7,7 @@ mod stage;
 mod text;
 mod theme;
 
-use eframe::egui::{self, CentralPanel, Frame, Key, Modifiers};
+use eframe::egui::{self, CentralPanel, Event, Frame, Key, Modifiers};
 use eframe::egui_wgpu::RenderState;
 use layout_gpu::renderer::RenderPipelines;
 use layout_gpu::solver::Pipelines;
@@ -38,6 +38,20 @@ pub fn shortcuts(ui: &egui::Ui, session: &Session, stage: &mut Stage, commands: 
     }
     if is_pressed(Modifiers::COMMAND, Key::Z) {
         commands.push(Command::Undo);
+    }
+    if is_pressed(Modifiers::COMMAND, Key::D) {
+        commands.push(Command::Duplicate);
+    }
+    // These arrive as events of their own instead of keys.
+    let has_event = |is_wanted: fn(&Event) -> bool| ui.input(|input| input.events.iter().any(is_wanted));
+    if has_event(|event| matches!(event, Event::Copy)) && !session.selection.is_empty() {
+        commands.push(Command::Copy);
+        // Pasting is only reported while the system clipboard has a text.
+        let names: Vec<String> = session.selection.iter().map(|id| session.name(*id)).collect();
+        ui.ctx().copy_text(names.join("\n"));
+    }
+    if has_event(|event| matches!(event, Event::Paste(_))) {
+        commands.push(Command::Paste);
     }
     for (mode, key, _) in Mode::ALL {
         if is_pressed(Modifiers::NONE, key) && mode.is_available(session) {

@@ -18,10 +18,15 @@ one card is open at a time.
 | `E` | Outliner: select, drag to reorder, double-click to rename. Its other tabs hold variables and accessibility |
 | `Esc` / `Enter` | Close or select the parent / go inside |
 | Arrows, `Alt` + arrows | Next element, reorder |
+| `Cmd C` `Cmd V` `Cmd D` | Copy, paste, duplicate the selection |
 | `A` `Delete` `0` `V` | Add, delete, fit, show the constraints of the selection |
 
 Drag a selected element within its row, column or grid to reorder it, or outside to take it out. Drop
 it on a container to put it in. Hold `Cmd` to put it into the innermost element under the pointer.
+
+Pasting puts the copies into the selected element, or on the canvas if nothing is selected. If a text, the
+original or a copy of it is selected, they go beside it. Duplicating always puts them beside the originals.
+Constraints between copied elements are copied too, those to anything else are not.
 
 While resizing, an edge snaps where the element fits its content, and where it fills its container. It
 then keeps following that size instead of a fixed one.

@@ -86,6 +86,24 @@ impl Rule {
             Rule::Separate { a, b, .. } => vec![a, b],
         }
     }
+
+    /// The same rule between other nodes.
+    pub fn with_nodes(self, other: impl Fn(NodeId) -> NodeId) -> Rule {
+        let moved = |a: Anchor| Anchor { node: other(a.node), ..a };
+        match self {
+            Rule::Place { a, b, offset, relation } => Rule::Place { a: moved(a), b: moved(b), offset, relation },
+            Rule::Pin { a, value, relation } => Rule::Pin { a: moved(a), value, relation },
+            Rule::Extent { node, axis, value, relation } => Rule::Extent { node: other(node), axis, value, relation },
+            Rule::Proportion { a, b, ratio, offset, relation } => {
+                Rule::Proportion { a: (other(a.0), a.1), b: (other(b.0), b.1), ratio, offset, relation }
+            }
+            Rule::EqualGap { a, b, c, axis } => Rule::EqualGap { a: other(a), b: other(b), c: other(c), axis },
+            Rule::Center { first, last, container, axis, offset } => {
+                Rule::Center { first: other(first), last: other(last), container: other(container), axis, offset }
+            }
+            Rule::Separate { a, b, gap } => Rule::Separate { a: other(a), b: other(b), gap },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
