@@ -322,7 +322,12 @@ impl Session {
                 }
             }
             Command::MoveTo(id, slot) => self.move_to(id, slot, [self.rect(id)[0], self.rect(id)[1]]),
-            Command::DropAt(id, slot, corner) => self.move_to(id, slot, corner),
+            Command::DropAt(id, slot, corner) => {
+                if slot.parent != self.document.element(id).parent {
+                    self.release(id);
+                }
+                self.move_to(id, slot, corner);
+            }
             Command::Connect(connection) => {
                 let strength = Strength::Required;
                 let added = self.connection_rules(connection).into_iter().map(|rule| Constraint { rule, strength });
@@ -362,6 +367,37 @@ impl Session {
         element.style = Style { fill: SAND, radius: 8.0, ..Style::NONE };
         element.material = Material::RIGID;
         self.selection = vec![self.document.add(parent, element)];
+    }
+
+    /// Removes the constraints that hold `id` to its parent and to what is inside it, so that it can be
+    /// put elsewhere. What they decided so far becomes its own size and position.
+    pub fn release(&mut self, id: NodeId) {
+        let Some(parent) = self.document.element(id).parent else { return };
+        let own = self.document.subtree(id);
+        let left_behind: Vec<NodeId> =
+            self.document.subtree(parent).into_iter().filter(|node| !own.contains(node)).collect();
+        let count = self.document.constraints.len();
+        self.document.constraints.retain(|constraint| {
+            let nodes = constraint.rule.nodes();
+            !nodes.contains(&id) || !nodes.iter().any(|node| left_behind.contains(node))
+        });
+        if self.document.constraints.len() == count {
+            return;
+        }
+        for axis in Axis::BOTH {
+            let follows_ratio = self.document.constraints.iter().any(|constraint| {
+                matches!(constraint.rule, Rule::Proportion { a, .. } if a == (id, axis))
+            });
+            let size = self.extent(id, axis).round();
+            let extent = &mut self.document.element_mut(id).size[axis as usize];
+            if extent.preferred == Preferred::Any && !follows_ratio {
+                extent.preferred = Preferred::Px(size.clamp(extent.min, extent.max));
+            }
+        }
+        let material = &mut self.document.element_mut(id).material;
+        if material.stiffness == 0.0 {
+            material.stiffness = Material::RIGID.stiffness;
+        }
     }
 
     /// `corner` is the top left corner on the canvas, for places where elements sit freely.

@@ -426,8 +426,8 @@ impl Stage {
             let ends = [self.to_screen(area, [x0, y0]), self.to_screen(area, [x1, y1])];
             painter.line_segment(ends, Stroke::new(3.0, theme::ACCENT));
         }
-        // The element itself waits in its row or column until it is let go.
-        if let (Grip::Reorder, Some(point)) = (drag.grip, ui.input(|input| input.pointer.latest_pos())) {
+        // The element itself waits until it is let go, held by its container or by constraints.
+        if let Some(point) = ui.input(|input| input.pointer.latest_pos()) {
             let corner = self.to_screen(area, drag.origin) + (point - self.to_screen(area, drag.pointer));
             let ghost = Rect::from_min_size(corner, self.screen_rect(area, session.rect(drag.id)).size());
             let stroke = Stroke::new(1.5, theme::ACCENT);
