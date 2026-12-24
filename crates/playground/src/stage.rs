@@ -5,7 +5,7 @@ use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
 use layout_engine::constraint::{Anchor, Axis, NodeId, Rule, Strength};
-use layout_engine::document::{Extent, Preferred, Role, tab_sequence};
+use layout_engine::document::{Element, Extent, Hold, Preferred, Role, tab_sequence};
 use layout_gpu::renderer::{Camera, Canvas, RenderPipelines, Scene};
 use std::sync::Arc;
 
@@ -71,6 +71,8 @@ pub struct Drag {
     pub origin: [f64; 2],
     /// Sizes that a resize snaps to.
     pub snaps: [[Option<Snap>; 2]; 2],
+    /// What held the element when the drag began.
+    pub hold: [Hold; 2],
 }
 
 pub struct Stage {
@@ -173,6 +175,7 @@ impl Stage {
         let scene = ScenePainter { scene: session.scene.clone(), pipelines: session.gpu.render.clone(), size };
         painter.add(egui_wgpu::Callback::new_paint_callback(area, scene));
         self.paint_constraints(&painter, area, session);
+        self.paint_holds(&painter, area, session);
         self.paint_spacing(&painter, area, session);
         self.paint_selection(&painter, area, session);
         self.paint_landing(ui, &painter, area, session);
@@ -311,32 +314,34 @@ impl Stage {
             if let Some((id, _, sides)) = grip_at(point) {
                 let [left, top, right, bottom] = session.rect(*id);
                 let start = [right - left, bottom - top];
-                let origin = session.document.element(*id).position;
+                let Element { position: origin, hold, .. } = *session.document.element(*id);
                 let snaps = session.snaps(ui.ctx(), *id, sides.map(|side| side != 0.0));
-                self.drag = Some(Drag { id: *id, grip: Grip::Resize(*sides), pointer, start, origin, snaps });
+                self.drag = Some(Drag { id: *id, grip: Grip::Resize(*sides), pointer, start, origin, snaps, hold });
             } else if let Some((id, _, corner)) = rounding_at(point) {
                 let [left, top, right, bottom] = session.rect(*id);
                 let element = session.document.element(*id);
                 let radius = (element.style.radius as f64).min((right - left).min(bottom - top) / 2.0);
-                let (start, origin) = ([radius; 2], element.position);
-                self.drag = Some(Drag { id: *id, grip: Grip::Round(*corner), pointer, start, origin, snaps: [[None; 2]; 2] });
+                let (start, origin, hold) = ([radius; 2], element.position, element.hold);
+                self.drag = Some(Drag { id: *id, grip: Grip::Round(*corner), pointer, start, origin, snaps: [[None; 2]; 2], hold });
             } else if let Some((id, _, grip @ Grip::Space { kind, .. })) = space_at(point) {
                 let mut element = session.document.element(*id).clone();
                 let value = match kind {
                     Spacing::Padding => element.padding,
                     Spacing::Gap => *element.layout.gap_mut().expect("only containers with a gap have gap zones"),
                 };
-                self.drag = Some(Drag { id: *id, grip: *grip, pointer, start: [value; 2], origin: element.position, snaps: [[None; 2]; 2] });
+                let hold = element.hold;
+                self.drag = Some(Drag { id: *id, grip: *grip, pointer, start: [value; 2], origin: element.position, snaps: [[None; 2]; 2], hold });
             } else if let Some(hit) = session.hit_test(pointer) {
                 let corner = |id| [session.rect(id)[0], session.rect(id)[1]];
                 if let Some(id) = session.reorderable(hit) {
-                    self.drag = Some(Drag { id, grip: Grip::Reorder, pointer, start: pointer, origin: corner(id), snaps: [[None; 2]; 2] });
+                    let hold = session.document.element(id).hold;
+                    self.drag = Some(Drag { id, grip: Grip::Reorder, pointer, start: pointer, origin: corner(id), snaps: [[None; 2]; 2], hold });
                     return;
                 }
                 let id = session.movable(hit);
                 commands.push(Command::Select { id: Some(id), extend: false });
-                let start = session.document.element(id).position;
-                self.drag = Some(Drag { id, grip: Grip::Move, pointer, start, origin: corner(id), snaps: [[None; 2]; 2] });
+                let Element { position: start, hold, .. } = *session.document.element(id);
+                self.drag = Some(Drag { id, grip: Grip::Move, pointer, start, origin: corner(id), snaps: [[None; 2]; 2], hold });
             }
         }
         if let (Some(drag), Some(point)) = (self.drag, response.interact_pointer_pos()) {
@@ -364,18 +369,28 @@ impl Stage {
                 let delta = pointer[axis] - drag.pointer[axis];
                 let value = drag.start[axis] + delta;
                 match drag.grip {
-                    Grip::Move => element.position[axis] = value.round(),
+                    Grip::Move => {
+                        element.position[axis] = value.round();
+                        element.hold[axis] = self.settle(drag.hold[axis].moved(delta));
+                    }
                     Grip::Resize(sides) if sides[axis] != 0.0 => {
                         let Extent { min, max, .. } = element.size[axis];
                         let dragged = drag.start[axis] + delta * sides[axis];
                         let distance = |snap: &Snap| (snap.size - dragged).abs() * self.zoom as f64;
                         let nearest = drag.snaps[axis].into_iter().flatten().min_by(|a, b| distance(a).total_cmp(&distance(b)));
                         let fixed = dragged.round().clamp(min, max);
+                        let resized = |size: f64| self.settle(drag.hold[axis].resized(sides[axis], size - drag.start[axis]));
+                        // Its sides decide the size, so they are what moves.
+                        if matches!(drag.hold[axis], Hold::Stretch(_)) {
+                            element.hold[axis] = resized(fixed);
+                            continue;
+                        }
                         let Snap { size, sizing } = nearest
                             .filter(|snap| distance(snap) < SNAP as f64)
                             .unwrap_or(Snap { size: fixed, sizing: Sizing::Fixed(fixed) });
                         session.set_sizing(&mut element, Axis::BOTH[axis], sizing);
                         // The opposite side stays in place.
+                        element.hold[axis] = resized(size);
                         if sides[axis] < 0.0 && has_position {
                             element.position[axis] = drag.origin[axis] + drag.start[axis] - size;
                         }
@@ -398,12 +413,34 @@ impl Stage {
         }
     }
 
+    /// Rounds the distances, and snaps to the padding of the container.
+    pub fn settle(&self, mut hold: Hold) -> Hold {
+        for distance in hold.distances_mut() {
+            let is_near = distance.abs() * (self.zoom as f64) < SNAP as f64;
+            *distance = if is_near { 0.0 } else { distance.round() };
+        }
+        hold
+    }
+
+    /// Shows which edges of its container the selected element keeps its distance to.
+    pub fn paint_holds(&self, painter: &egui::Painter, area: Rect, session: &Session) {
+        let Some(id) = session.selected() else { return };
+        for line in session.hold_lines(id) {
+            let [from, to] = line.map(|point| self.to_screen(area, point));
+            painter.line_segment([from, to], Stroke::new(1.5, theme::ACCENT));
+            painter.circle_filled(to, 3.0, theme::ACCENT);
+        }
+    }
+
     /// Marks the sides that have snapped to the natural size.
     pub fn paint_snap(&self, painter: &egui::Painter, area: Rect, session: &Session) {
         let Some(Drag { id, grip: Grip::Resize(sides), .. }) = self.drag else { return };
         let rect = self.screen_rect(area, session.rect(id)).expand(1.0);
         let element = session.document.element(id);
-        let is_snapped = |axis: usize| sides[axis] != 0.0 && element.size[axis].preferred == Preferred::Content;
+        let is_snapped = |axis: usize| {
+            let is_stretched = matches!(element.hold[axis], Hold::Stretch(_));
+            sides[axis] != 0.0 && element.size[axis].preferred == Preferred::Content && !is_stretched
+        };
         let stroke = Stroke::new(4.0, theme::SPRING);
         if is_snapped(0) {
             painter.vline(if sides[0] > 0.0 { rect.right() } else { rect.left() }, rect.y_range(), stroke);

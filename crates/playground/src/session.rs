@@ -4,7 +4,7 @@ use crate::text::{EguiShaper, Glyphs};
 use eframe::egui::Context;
 use layout_engine::constraint::{Anchor, Axis, Constraint, NodeId, Relation, Rule, Strength, anchor};
 use layout_engine::cpu::{Settings, State, solve};
-use layout_engine::document::{Document, Element, Extent, Layout, Material, Preferred, Style};
+use layout_engine::document::{Document, Element, Extent, Hold, Layout, Material, Preferred, Style};
 use layout_engine::lower::{check, check_element, is_filled, lower_part, main_axis, relower};
 use layout_engine::parts::{Part, Parts};
 use layout_engine::plan::Plan;
@@ -324,8 +324,24 @@ impl Session {
             }
             Command::Connect(connection) => {
                 let strength = Strength::Required;
-                let added = self.connection_rules(connection).into_iter().map(|rule| Constraint { rule, strength });
-                self.document.constraints.extend(added);
+                let mut rules = self.connection_rules(connection);
+                if let Connection::Align(axis, at) = connection {
+                    // Children hold on to their own container, which respects its padding.
+                    rules.retain(|rule| {
+                        let nodes = rule.nodes();
+                        let is_child = |id: &NodeId| {
+                            let element = self.document.element(*id);
+                            self.is_free(element) && element.parent.is_some_and(|parent| nodes.contains(&parent))
+                        };
+                        let Some(child) = nodes.iter().copied().find(is_child) else { return true };
+                        let hold = [Hold::Start(0.0), Hold::Center(0.0), Hold::End(0.0)][(at * 2.0) as usize];
+                        let mut element = self.document.element(child).clone();
+                        self.set_hold(&mut element, child, axis, hold);
+                        *self.document.element_mut(child) = element;
+                        false
+                    });
+                }
+                self.document.constraints.extend(rules.into_iter().map(|rule| Constraint { rule, strength }));
             }
             Command::SetConstraint(index, constraint) => self.document.constraints[index] = constraint,
             Command::RemoveConstraint(index) => {
@@ -412,6 +428,7 @@ impl Session {
         let mut element = self.document.element(id).clone();
         element.position = [corner[0] - origin[0], corner[1] - origin[1]];
         element.cell = None;
+        element.hold = [Hold::Position; 2];
         if parent.is_none_or(|parent| self.document.element(parent).layout == Layout::Free) {
             for axis in Axis::BOTH {
                 // Nothing stretches the element there, so it keeps the size it was stretched to.
@@ -661,6 +678,55 @@ impl Session {
         (is_placed && self.document.subtree(id).contains(&hit)).then_some(id)
     }
 
+    /// Whether the element can be anywhere in its container.
+    pub fn is_free(&self, element: &Element) -> bool {
+        element.parent.is_some_and(|parent| self.document.element(parent).layout == Layout::Free)
+    }
+
+    /// Changes what `element`, the new version of `id`, keeps its distance to.
+    pub fn set_hold(&self, element: &mut Element, id: NodeId, axis: Axis, hold: Hold) {
+        let i = axis as usize;
+        let is_stretched = |hold| matches!(hold, Hold::Stretch(_));
+        if is_stretched(hold) {
+            element.size[i].preferred = Preferred::Content;
+        } else if is_stretched(element.hold[i]) && !(element.text.is_some() && axis == Axis::Y) {
+            element.size[i].preferred = Preferred::Px(self.extent(id, axis).round());
+        }
+        if hold == Hold::Position {
+            let parent = element.parent.expect("only children hold on to something");
+            element.position[i] = (self.rect(id)[i] - self.rect(parent)[i]).round();
+            if element.material.stiffness == 0.0 {
+                element.material.stiffness = Material::RIGID.stiffness;
+            }
+        }
+        element.hold[i] = hold;
+    }
+
+    /// Lines from the sides that hold `id` to the edges of its container.
+    pub fn hold_lines(&self, id: NodeId) -> Vec<[[f64; 2]; 2]> {
+        let element = self.document.element(id);
+        let Some(parent) = element.parent.filter(|_| self.is_free(element)) else { return vec![] };
+        let (own, outer) = (self.rect(id), self.rect(parent));
+        let middle = |rect: [f64; 4], axis: usize| (rect[axis] + rect[axis + 2]) / 2.0;
+        let mut lines = vec![];
+        for axis in 0..2 {
+            let start = (own[axis], outer[axis]);
+            let end = (own[axis + 2], outer[axis + 2]);
+            let spans = match element.hold[axis] {
+                Hold::Position => vec![],
+                Hold::Start(_) => vec![start],
+                Hold::Center(_) => vec![(middle(own, axis), middle(outer, axis))],
+                Hold::End(_) => vec![end],
+                Hold::Stretch(_) => vec![start, end],
+            };
+            let across = middle(own, 1 - axis);
+            lines.extend(spans.into_iter().map(|(from, to)| {
+                [from, to].map(|along| if axis == 0 { [along, across] } else { [across, along] })
+            }));
+        }
+        lines
+    }
+
     /// Whether the elements around `element` divide the space on this axis by fractions.
     pub fn is_shared(&self, element: &Element, axis: Axis) -> bool {
         element.parent.is_some_and(|parent| main_axis(&self.document.element(parent).layout) == Some(axis))
@@ -691,13 +757,13 @@ impl Session {
         let is_stretched = !is_shared && is_filled(&self.document, &free, axis);
         // Wrapping containers need a width to wrap at.
         let is_wrapping = axis == Axis::X && matches!(element.layout, Layout::Wrap { .. });
-        if !is_stretched && !is_wrapping {
+        if (!is_stretched || self.is_free(element)) && !is_wrapping {
             options.push(Sizing::Fit);
         }
         if is_shared {
             let fraction = element.material.expansion;
             options.push(Sizing::Fill(Some(if fraction > 0.0 { fraction } else { 1.0 })));
-        } else if is_stretched {
+        } else if is_stretched || self.is_free(element) {
             options.push(Sizing::Fill(None));
         }
         options
@@ -709,6 +775,15 @@ impl Session {
                 Sizing::Fixed(_) => (0.0, 0.0),
                 Sizing::Fit => (1.0, 0.0),
                 Sizing::Fill(fraction) => (1.0, fraction.expect("shared space is divided by fractions")),
+            };
+        }
+        if self.is_free(element) {
+            let hold = &mut element.hold[axis as usize];
+            *hold = match (sizing, *hold) {
+                (Sizing::Fill(_), Hold::Stretch(distances)) => Hold::Stretch(distances),
+                (Sizing::Fill(_), _) => Hold::Stretch([0.0; 2]),
+                (_, Hold::Stretch([start, _])) => Hold::Start(start),
+                (_, hold) => hold,
             };
         }
         let extent = &mut element.size[axis as usize];
@@ -723,7 +798,14 @@ impl Session {
     pub fn snaps(&self, ctx: &Context, id: NodeId, axes: [bool; 2]) -> [[Option<Snap>; 2]; 2] {
         let options = Axis::BOTH.map(|axis| {
             let options = if axes[axis as usize] { self.sizings(id, axis) } else { vec![] };
-            options.into_iter().filter(|sizing| !matches!(sizing, Sizing::Fixed(_))).collect::<Vec<_>>()
+            // Filling a free container also moves the element, so a resize cannot end there.
+            let is_free = self.is_free(self.document.element(id));
+            let is_snap = |sizing: &Sizing| match sizing {
+                Sizing::Fixed(_) => false,
+                Sizing::Fit => true,
+                Sizing::Fill(_) => !is_free,
+            };
+            options.into_iter().filter(is_snap).collect::<Vec<_>>()
         });
         // Nothing outside this part can have an influence.
         let part = &self.parts.part_of(&self.document, id).lowered;

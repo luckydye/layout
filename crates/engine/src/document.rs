@@ -90,7 +90,7 @@ pub struct Cell {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layout {
-    /// Children sit at their authored position relative to this element.
+    /// Children sit at their authored position relative to this element, or where they `hold` on to it.
     Free,
     Row { gap: f64, justify: Justify, align: Align },
     Column { gap: f64, justify: Justify, align: Align },
@@ -107,6 +107,53 @@ impl Layout {
             Layout::Row { gap, .. } | Layout::Column { gap, .. } | Layout::Wrap { gap } | Layout::Grid { gap, .. } => {
                 Some(gap)
             }
+        }
+    }
+}
+
+/// What an element inside `Layout::Free` keeps its distance to on one axis. Distances start at the
+/// padding of the parent and count inwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hold {
+    /// Rests at its `position`, as firmly as its material says.
+    Position,
+    Start(f64),
+    /// Distance between the centres.
+    Center(f64),
+    End(f64),
+    /// Between both sides, which decide its size.
+    Stretch([f64; 2]),
+}
+
+impl Hold {
+    pub fn moved(self, by: f64) -> Hold {
+        match self {
+            Hold::Position => Hold::Position,
+            Hold::Start(distance) => Hold::Start(distance + by),
+            Hold::Center(distance) => Hold::Center(distance + by),
+            Hold::End(distance) => Hold::End(distance - by),
+            Hold::Stretch([start, end]) => Hold::Stretch([start + by, end - by]),
+        }
+    }
+
+    /// After the element grew by `growth` at its start (`side` -1) or end (1), and stayed in place at
+    /// the other.
+    pub fn resized(self, side: f64, growth: f64) -> Hold {
+        match self {
+            Hold::Start(distance) if side < 0.0 => Hold::Start(distance - growth),
+            Hold::End(distance) if side > 0.0 => Hold::End(distance - growth),
+            Hold::Center(distance) => Hold::Center(distance + side * growth / 2.0),
+            Hold::Stretch([start, end]) if side < 0.0 => Hold::Stretch([start - growth, end]),
+            Hold::Stretch([start, end]) => Hold::Stretch([start, end - growth]),
+            _ => self,
+        }
+    }
+
+    pub fn distances_mut(&mut self) -> &mut [f64] {
+        match self {
+            Hold::Position => &mut [],
+            Hold::Start(distance) | Hold::Center(distance) | Hold::End(distance) => std::slice::from_mut(distance),
+            Hold::Stretch(distances) => distances,
         }
     }
 }
@@ -175,6 +222,8 @@ pub struct Element {
     pub children: Vec<NodeId>,
     /// Relative to the parent. Only used by roots and children of `Layout::Free`.
     pub position: [f64; 2],
+    /// Only used by children of `Layout::Free`.
+    pub hold: [Hold; 2],
     pub size: [Extent; 2],
     pub padding: f64,
     pub material: Material,
@@ -192,6 +241,7 @@ impl Element {
             parent: None,
             children: vec![],
             position: [0.0; 2],
+            hold: [Hold::Position; 2],
             size: [Extent::CONTENT; 2],
             padding: 0.0,
             material: Material::RIGID,

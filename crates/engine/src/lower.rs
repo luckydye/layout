@@ -1,7 +1,7 @@
 //! Compiles the element tree and its layout modes into constraints.
 
 use crate::constraint::{Anchor, Axis, Constraint, NodeId, Relation::*, Rule, Strength, Strength::*, anchor};
-use crate::document::{Align, Cell, Document, Element, Extent, Justify, Layout, Preferred, Text, Track};
+use crate::document::{Align, Cell, Document, Element, Extent, Hold, Justify, Layout, Preferred, Text, Track};
 use crate::problem::{Flow, FlowItem, NONE, Problem};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -168,7 +168,8 @@ pub fn is_filled(document: &Document, element: &Element, axis: Axis) -> bool {
     }
     let Some(parent) = element.parent else { return false };
     match &document.element(parent).layout {
-        Layout::Free | Layout::Wrap { .. } => false,
+        Layout::Free => matches!(element.hold[axis as usize], Hold::Stretch(_)),
+        Layout::Wrap { .. } => false,
         Layout::Grid { .. } => true,
         Layout::Row { align, .. } | Layout::Column { align, .. } => {
             if main_axis(&document.element(parent).layout) == Some(axis) {
@@ -553,11 +554,30 @@ pub fn lower_free(document: &Document, id: NodeId, element: &Element, problem: &
     for child in &element.children {
         let child_element = document.element(*child);
         for axis in Axis::BOTH {
-            if let Some(strength) = position_strength(child_element) {
-                let offset = child_element.position[axis as usize];
-                problem.add(place(anchor(*child, axis, 0.0), anchor(id, axis, 0.0), offset, Equal, strength));
+            let mut hold = |at, offset, strength| {
+                problem.add(place(anchor(*child, axis, at), anchor(id, axis, at), offset, Equal, strength));
+            };
+            let padding = element.padding;
+            match child_element.hold[axis as usize] {
+                Hold::Position => {
+                    if let Some(strength) = position_strength(child_element) {
+                        hold(0.0, child_element.position[axis as usize], strength);
+                    }
+                }
+                Hold::Start(distance) => hold(0.0, padding + distance, Required),
+                Hold::Center(distance) => hold(0.5, distance, Required),
+                Hold::End(distance) => hold(1.0, -padding - distance, Required),
+                Hold::Stretch([start, end]) => {
+                    hold(0.0, padding + start, Required);
+                    // Gives way if the content needs more.
+                    hold(1.0, -padding - end, Yielding { force: force::FILL });
+                }
             }
             if is_hugging(document, element, axis) {
+                if matches!(child_element.hold[axis as usize], Hold::Center(_) | Hold::End(_)) {
+                    let strength = Yielding { force: force::CONTAIN };
+                    problem.add(place(anchor(*child, axis, 0.0), anchor(id, axis, 0.0), padding, AtLeast, strength));
+                }
                 contain_end(id, *child, axis, element.padding, problem);
             }
         }

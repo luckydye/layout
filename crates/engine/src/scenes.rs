@@ -102,7 +102,7 @@ pub fn showcase() -> Document {
         loose(Element { size: [Extent::ANY; 2], style, ..Element::new(name) })
     };
 
-    let mut view = panel("View", Layout::Free, 0.0);
+    let mut view = panel("View", Layout::Free, 18.0);
     view.size[0] = Extent::CONTENT.bounded(380.0, f64::INFINITY);
     view.material.expansion = 1.6;
     view.style = Style { fill: hex(0x4A5590, 1.0), radius: 20.0, clip: true, ..Style::NONE };
@@ -170,14 +170,11 @@ pub fn showcase() -> Document {
     d.add(Some(title), text("Long Saddle to Kestrel Hut", 16.0, cream, Role::Paragraph));
 
     // Glass over the ridges, held at the lower edge of the view.
-    let mut forecast = loose(card("Forecast", column(14.0), 18.0));
-    forecast.size[0] = Extent::ANY;
+    let mut forecast = card("Forecast", column(14.0), 18.0);
+    forecast.hold = [Hold::Stretch([0.0; 2]), Hold::End(0.0)];
     forecast.style =
         Style { fill: hex(0xFFFFFF, 0.14), border: hex(0xFFFFFF, 0.28), radius: 20.0, blur: 16.0, shadow: 18.0, ..forecast.style };
     let forecast = d.add(Some(view), forecast);
-    for (axis, at, inset) in [(X, 0.0, 18.0), (X, 1.0, -18.0), (Y, 1.0, -18.0)] {
-        place(&mut d, anchor(forecast, axis, at), anchor(view, axis, at), inset, Equal);
-    }
     let spread = Layout::Row { gap: 12.0, justify: Justify::SpaceBetween, align: Align::Center };
     let heading = d.add(Some(forecast), panel("Forecast heading", spread.clone(), 0.0));
     d.add(Some(heading), text("Clear until midnight", 16.0, cream, Role::Heading));

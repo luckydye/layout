@@ -8,7 +8,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use layout_engine::constraint::Axis;
-use layout_engine::document::{Align, Extent, Justify, Layout};
+use layout_engine::document::{Align, Extent, Hold, Justify, Layout};
 
 /// The size at the right end of a range. Beyond it there is no limit.
 pub const LARGEST: f64 = 2000.0;
@@ -135,6 +135,85 @@ pub fn sizing(ui: &mut Ui, axis: Axis, options: &[Sizing], current: Option<Sizin
         }
     });
     picked
+}
+
+/// Which side of its container an element sticks to, and how far from the padding there. Returns a
+/// new choice.
+pub fn hold(ui: &mut Ui, axis: Axis, current: Hold) -> Option<Hold> {
+    let is_across = axis == Axis::X;
+    let choices = [
+        (Hold::Position, "Free", "Stays where you put it"),
+        (Hold::Start(0.0), if is_across { "Left" } else { "Top" }, "Sticks to this side of the container"),
+        (Hold::Center(0.0), if is_across { "Centre" } else { "Middle" }, "Stays in the middle of the container"),
+        (Hold::End(0.0), if is_across { "Right" } else { "Bottom" }, "Sticks to this side of the container"),
+        (Hold::Stretch([0.0; 2]), "Stretch", "Sticks to both sides and grows with the container"),
+    ];
+    let hints = choices.map(|(_, name, hint)| format!("{name}: {}", hint.to_lowercase()));
+    let kind = std::mem::discriminant::<Hold>;
+    let segments: [Segment; 5] = std::array::from_fn(|i| Segment {
+        name: choices[i].1,
+        hint: &hints[i],
+        is_active: kind(&choices[i].0) == kind(&current),
+        is_enabled: true,
+    });
+    let mut picked = None;
+    row(ui, if is_across { "Across" } else { "Down" }, |ui| {
+        let size = vec2(control_width(ui), HEIGHT);
+        let id = if is_across { "hold across" } else { "hold down" };
+        let index = segmented(ui, id, size, &segments, |painter, i, cell, ink| {
+            draw_hold(painter, Rect::from_center_size(cell.center(), Vec2::splat(14.0)), ink, axis, choices[i].0);
+        });
+        picked = index.map(|index| choices[index].0);
+        let mut changed = current;
+        match changed.distances_mut() {
+            [] => readout(ui, "–"),
+            [start, end] if start != end => readout(ui, &format!("{start:.0} · {end:.0}")),
+            distances => {
+                let mut value = distances[0];
+                let field = DragValue::new(&mut value).max_decimals(0).update_while_editing(false);
+                let hint = if matches!(current, Hold::Center(_)) { "Distance from the middle" } else { "Distance from the padding" };
+                if ui.add_sized(vec2(VALUE, HEIGHT), field).on_hover_text(hint).changed() {
+                    distances.fill(value.round());
+                    picked = Some(changed);
+                }
+            }
+        }
+    });
+    picked
+}
+
+/// An element next to the line it holds on to.
+pub fn draw_hold(painter: &Painter, area: Rect, color: Color32, axis: Axis, hold: Hold) {
+    let turn = |v: Vec2| if axis == Axis::X { v } else { vec2(v.y, v.x) };
+    let part = |[along, across, length, thickness]: [f32; 4], rounding: f32| {
+        let corner = area.min + turn(vec2(along, across)) * area.width();
+        painter.rect_filled(Rect::from_min_size(corner, turn(vec2(length, thickness)) * area.width()), rounding, color);
+    };
+    let line = |along: f32| part([along, 0.0, 0.1, 1.0], 0.0);
+    match hold {
+        Hold::Position => {
+            for sign in [-1.0, 1.0] {
+                painter.arrow(area.center(), turn(vec2(7.0 * sign, 0.0)), Stroke::new(1.3, color));
+            }
+        }
+        Hold::Start(_) => {
+            line(0.0);
+            part([0.2, 0.25, 0.55, 0.5], 1.5);
+        }
+        Hold::Center(_) => {
+            line(0.45);
+            part([0.15, 0.25, 0.7, 0.5], 1.5);
+        }
+        Hold::End(_) => {
+            line(0.9);
+            part([0.25, 0.25, 0.55, 0.5], 1.5);
+        }
+        Hold::Stretch(_) => {
+            line(0.0);
+            line(0.9);
+            part([0.2, 0.25, 0.6, 0.5], 1.5);
+        }
+    }
 }
 
 /// Returns the index of a new layout.

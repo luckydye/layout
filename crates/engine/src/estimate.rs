@@ -3,7 +3,7 @@
 
 use crate::constraint::{Anchor, Axis, NodeId, Relation, Rule};
 use crate::cpu::break_lines;
-use crate::document::{Align, Document, Element, Justify, Layout, Preferred, Track};
+use crate::document::{Align, Document, Element, Hold, Justify, Layout, Preferred, Track};
 use crate::lower::{Lowered, assign_cells, count_rows, is_filled, main_axis};
 use crate::problem::{FlowItem, NONE};
 use std::collections::HashMap;
@@ -161,8 +161,16 @@ impl Estimate<'_> {
             Layout::Row { .. } | Layout::Column { .. } | Layout::Wrap { .. } => widest() + padding,
             Layout::Grid { gap, .. } => with_gaps(&self.tracks(element, axis).1, *gap) + padding,
             Layout::Free => {
-                let starts = element.children.iter().map(|child| self.document.element(*child).position[axis as usize]);
-                starts.zip(&sizes).map(|(start, size)| start + size).fold(0.0, f64::max) + element.padding
+                let ends = element.children.iter().zip(&sizes).map(|(child, size)| {
+                    let child = self.document.element(*child);
+                    size + match child.hold[axis as usize] {
+                        Hold::Position => child.position[axis as usize],
+                        Hold::Start(distance) | Hold::End(distance) => element.padding + distance,
+                        Hold::Center(distance) => element.padding + 2.0 * distance.abs(),
+                        Hold::Stretch([start, end]) => element.padding + start + end,
+                    }
+                });
+                ends.fold(0.0, f64::max) + element.padding
             }
         };
         let extent = element.size[axis as usize];
@@ -219,8 +227,16 @@ impl Estimate<'_> {
             order.sort_by_key(|i| children[*i].material.stiffness == 0.0);
             for i in order {
                 let child = element.children[i];
-                let start = span[0] + children[i].position[axis as usize];
-                let span = self.follow_rules(child, axis, [start, self.natural[self.node(child)][axis as usize]]);
+                let size = self.natural[self.node(child)][axis as usize];
+                let (low, high) = (span[0] + element.padding, span[0] + span[1] - element.padding);
+                let span = match children[i].hold[axis as usize] {
+                    Hold::Position => [span[0] + children[i].position[axis as usize], size],
+                    Hold::Start(distance) => [low + distance, size],
+                    Hold::Center(distance) => [(low + high - size) / 2.0 + distance, size],
+                    Hold::End(distance) => [high - distance - size, size],
+                    Hold::Stretch([start, end]) => [low + start, high - end - low - start],
+                };
+                let span = self.follow_rules(child, axis, span);
                 self.arrange(child, axis, span);
             }
             return;

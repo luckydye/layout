@@ -11,7 +11,7 @@ one card is open at a time.
 
 | Key | |
 |---|---|
-| `D` | Design: fixed, fit or fill (`2fr`), how children are placed and clipped, colours, opacity, backdrop blur |
+| `D` | Design: fixed, fit or fill (`2fr`), what it sticks to, how children are placed and clipped, colours, opacity, backdrop blur |
 | `X` | Extras: size limits, constraints, material. With several elements selected: connect them |
 | `T` or double-click | Edit text in place |
 | `I` `Space` | Solver, menu |
@@ -29,6 +29,12 @@ stretches it. It then keeps following that size instead of a fixed one.
 Click a size in the label below an element to type an exact one.
 
 Drag the round handles inside the corners to round them.
+
+Inside a free container, Position in the Design card says what an element sticks to on each axis: the
+start, the middle, the end or both sides. It then follows when the container is resized. The number is
+the distance from the container's padding, so 0 lies on the padding. Dragging the element changes the
+distance and snaps to the padding. Selecting an element together with its free container and choosing
+Connect, Align does the same.
 
 In Design, drag the marks in gaps and padding on the canvas to change them.
 

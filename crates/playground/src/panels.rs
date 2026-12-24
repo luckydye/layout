@@ -385,6 +385,15 @@ pub fn element(ui: &mut Ui, session: &Session, mode: Mode, commands: &mut Vec<Co
                     session.set_sizing(&mut element, axis, sizing);
                 }
             }
+            if session.is_free(original) {
+                ui.add_space(8.0);
+                controls::title(ui, "Position");
+                for axis in Axis::BOTH {
+                    if let Some(hold) = controls::hold(ui, axis, original.hold[axis as usize]) {
+                        session.set_hold(&mut element, id, axis, hold);
+                    }
+                }
+            }
             if original.text.is_none() {
                 ui.add_space(8.0);
                 controls::title(ui, "Children");
