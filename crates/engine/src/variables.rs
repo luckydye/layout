@@ -4,6 +4,7 @@
 use crate::constraint::NodeId;
 use crate::document::{Document, Element};
 use std::collections::BTreeMap;
+use std::mem::discriminant;
 
 pub type VariableId = u64;
 
@@ -45,6 +46,10 @@ impl Property {
     pub const PADDING: [Property; 4] =
         [Property::Padding(0), Property::Padding(1), Property::Padding(2), Property::Padding(3)];
     pub const COLORS: [Property; 3] = [Property::Fill, Property::Border, Property::Text];
+
+    pub fn all() -> impl Iterator<Item = Property> {
+        Property::PADDING.into_iter().chain(Property::COLORS).chain([Property::Gap, Property::Radius])
+    }
 }
 
 impl Element {
@@ -69,6 +74,17 @@ impl Element {
             (Property::Border, Value::Color(value)) => self.style.border = value,
             (Property::Text, Value::Color(value)) => self.text.as_mut().expect("the element has a text").color = value,
             _ => panic!("{property:?} cannot be {value:?}"),
+        }
+    }
+
+    /// Takes over the values of linked variables. Drops the links that lead to none of the right kind.
+    pub fn follow_links(&mut self, variables: &BTreeMap<VariableId, Variable>) {
+        for (property, id) in std::mem::take(&mut self.links) {
+            let kind = self.property(property).map(|value| discriminant(&value));
+            if let Some(variable) = variables.get(&id).filter(|variable| kind == Some(discriminant(&variable.value))) {
+                self.set_property(property, variable.value);
+                self.links.insert(property, id);
+            }
         }
     }
 

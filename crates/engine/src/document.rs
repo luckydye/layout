@@ -4,7 +4,6 @@ use crate::constraint::{Axis, Constraint, ConstraintId, NodeId};
 use crate::order::{Order, order_between};
 use crate::variables::{Property, Variable, VariableId};
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::discriminant;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -343,17 +342,11 @@ impl Document {
         copies: &mut BTreeMap<NodeId, NodeId>,
     ) -> NodeId {
         let mut element = source.element(id).clone();
-        for (property, linked) in std::mem::take(&mut element.links) {
-            let original = &source.variables[&linked];
-            // Another document can use the same id for something else.
-            let is_same = |variable: &&Variable| {
-                variable.name == original.name && discriminant(&variable.value) == discriminant(&original.value)
-            };
-            if let Some(variable) = self.variables.get(&linked).filter(is_same) {
-                element.set_property(property, variable.value);
-                element.links.insert(property, linked);
-            }
-        }
+        // Another document can use the same id for something else.
+        element.links.retain(|_, linked| {
+            self.variables.get(linked).is_some_and(|variable| variable.name == source.variables[linked].name)
+        });
+        element.follow_links(&self.variables);
         let copy = self.add(parent, element);
         copies.insert(id, copy);
         for child in &source.element(id).children {

@@ -14,4 +14,5 @@ pub mod plan;
 pub mod problem;
 pub mod render_graph;
 pub mod scenes;
+pub mod shared;
 pub mod variables;

@@ -122,6 +122,20 @@ cargo run --release -p layout-gpu --example scaling -- board 1000 # edits by doc
 cargo test --release --no-fail-fast                               # GPU against CPU, edits against starting over, engine against CSS
 ```
 
+## Multiplayer
+
+Peers exchange changes of the document and solve the layout on their own. The engine has no network and
+no merging. It is made to work with a shared data type like [Yjs](https://github.com/yjs/yjs), without a
+server that decides:
+
+- `Document::changes_since` turns an edit into changes of single attributes. `Shared` takes the merged ones.
+- `Shared::resolve` makes a document of the merged state. Where edits do not fit together, such as two
+  elements moved into each other, every peer resolves them in the same way.
+- `Parts::restart` ends an edit. It makes the layout depend on the document only, not on earlier edits.
+- Peers need the same version of the engine, the same fonts, and a different `Ids::peer` each.
+
+The playground does not connect to others yet.
+
 ## Open problems
 
 - **Overflow.** `matches_css_flexbox` compares 300 random nested layouts with
@@ -133,7 +147,9 @@ cargo test --release --no-fail-fast                               # GPU against 
 - **Large trees.** A part is compiled as a whole when its structure changes. With 1,000 cards inside one
   frame instead of side by side, adding an element takes about 50 ms.
 - **More than one answer.** "Never overlap" moves elements in the direction that needs the least
-  movement, so the result depends on where they start. The same goes for contents that overflow.
+  movement, so the result depends on where they start. The same goes for contents that overflow. The start
+  follows from the document alone, so equal documents look equal, but the choice can be surprising: a
+  dragged element may jump when it is let go.
 - **No comparison with a conventional engine's speed yet.** Only results are compared so far.
 - **Missing.** Growing and shrinking inside wrapping containers, bidirectional text, hyphenation, and a
   nested accessibility tree (focusable elements are exposed as a flat list).
