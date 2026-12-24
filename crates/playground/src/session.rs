@@ -746,6 +746,8 @@ impl Session {
         let scene = Scene::new(&self.gpu.device, &self.gpu.render, &self.solver, &pictures, &self.glyphs.atlas);
         self.scene = Arc::new(scene);
         self.needs_redraw = false;
+        // The frame that is being made still shows the old scene.
+        ctx.request_repaint();
     }
 
     /// Uploads what is shown of these parts. The solver gets those that are waiting later, see `send`.

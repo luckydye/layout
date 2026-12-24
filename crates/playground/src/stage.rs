@@ -9,11 +9,38 @@ use layout_engine::document::{Element, Extent, Hold, Role, tab_sequence};
 use layout_engine::problem::NONE;
 use layout_gpu::renderer::{Camera, Canvas, RenderPipelines, Scene};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const HANDLE: f32 = 9.0;
 pub const CORNERS: [[f64; 2]; 4] = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
 /// Distance on screen at which a resize snaps.
 pub const SNAP: f32 = 8.0;
+/// Seconds without zooming after which texts are drawn sharply again.
+pub const ZOOM_REST: f64 = 0.12;
+
+/// By how much this frame zooms. egui spreads every notch of a mouse wheel over several frames, which makes
+/// the canvas trail behind.
+pub fn zoom_factor(ctx: &egui::Context) -> f32 {
+    let options = ctx.options(|options| options.input_options.clone());
+    ctx.input(|input| {
+        if let Some(touch) = input.multi_touch() {
+            return touch.zoom_delta;
+        }
+        let factor = |event: &egui::Event| match event {
+            egui::Event::Zoom(factor) => *factor,
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command => {
+                let points = match unit {
+                    egui::MouseWheelUnit::Point => 1.0,
+                    egui::MouseWheelUnit::Line => options.line_scroll_speed,
+                    egui::MouseWheelUnit::Page => input.viewport_rect().height(),
+                };
+                ((delta.x + delta.y) * points * options.scroll_zoom_speed).exp()
+            }
+            _ => 1.0,
+        };
+        input.events.iter().map(factor).product()
+    })
+}
 
 /// What is being edited. One card is open at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +108,10 @@ pub struct Stage {
     /// Offset of the world origin from the top left of the stage, in points.
     pub pan: Vec2,
     pub zoom: f32,
+    /// When the zoom last changed under the pointer.
+    pub last_zoom: f64,
+    /// Pixels per world unit that glyphs are rasterised at.
+    pub glyph_scale: f32,
     pub drag: Option<Drag>,
     /// Where the dragged element will land, if that differs from where it is.
     pub landing: Option<Landing>,
@@ -120,7 +151,7 @@ impl CallbackTrait for ScenePainter {
 
 impl Stage {
     pub fn new() -> Stage {
-        Stage { pan: Vec2::ZERO, zoom: 1.0, drag: None, landing: None, needs_fit: true, mode: None, shows_constraints: true, shows_outliner: false }
+        Stage { pan: Vec2::ZERO, zoom: 1.0, last_zoom: f64::NEG_INFINITY, glyph_scale: 1.0, drag: None, landing: None, needs_fit: true, mode: None, shows_constraints: true, shows_outliner: false }
     }
 
     /// The element that is being moved or resized.
@@ -128,9 +159,20 @@ impl Stage {
         self.drag.filter(|drag| matches!(drag.grip, Grip::Move | Grip::Resize(_))).map(|drag| drag.id)
     }
 
-    /// Glyphs are rasterised at powers of the square root of two, so zooming rarely rebuilds them.
-    pub fn glyph_scale(&self) -> f32 {
-        2.0_f32.powf((self.zoom.log2() * 2.0).ceil() * 0.5).clamp(0.25, 8.0)
+    /// Fits the glyphs to the zoom once it rests, because rebuilding them can take longer than a frame.
+    /// Until then they are scaled. They are rasterised at powers of the square root of two, so small changes
+    /// of the zoom keep them.
+    pub fn sharpen(&mut self, ctx: &egui::Context) {
+        let scale = 2.0_f32.powf((self.zoom.log2() * 2.0).ceil() * 0.5).clamp(0.25, 8.0);
+        if scale == self.glyph_scale {
+            return;
+        }
+        let remaining = self.last_zoom + ZOOM_REST - ctx.input(|input| input.time);
+        if remaining > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        } else {
+            self.glyph_scale = scale;
+        }
     }
 
     pub fn to_world(&self, area: Rect, point: Pos2) -> [f64; 2] {
@@ -164,6 +206,7 @@ impl Stage {
             self.fit(area, session.bounds(&session.document.roots));
         }
         self.navigate(ui, area, &response);
+        self.sharpen(ui.ctx());
         self.manipulate(ui, area, &response, session, commands);
 
         let painter = ui.painter_at(area);
@@ -196,14 +239,16 @@ impl Stage {
         if !response.contains_pointer() {
             return;
         }
-        let (scroll, zoom, pointer) =
-            ui.input(|input| (input.smooth_scroll_delta(), input.zoom_delta(), input.pointer.hover_pos()));
+        let zoom = zoom_factor(ui.ctx());
+        let (scroll, pointer, time) =
+            ui.input(|input| (input.smooth_scroll_delta(), input.pointer.hover_pos(), input.time));
         self.pan += scroll;
         if let Some(pointer) = pointer.filter(|_| zoom != 1.0) {
             let next = (self.zoom * zoom).clamp(0.02, 16.0);
             let local = pointer - area.min;
             self.pan = local - (local - self.pan) * (next / self.zoom);
             self.zoom = next;
+            self.last_zoom = time;
         }
     }
 

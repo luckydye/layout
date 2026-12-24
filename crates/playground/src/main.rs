@@ -122,7 +122,7 @@ impl eframe::App for Playground {
         let press = current_press.or(std::mem::replace(&mut self.last_press, current_press));
         // Fit once the new scene has been solved.
         self.stage.needs_fit |= commands.iter().any(|command| matches!(command, Command::LoadScene(_)));
-        session.update(&ctx, commands, press, self.stage.glyph_scale());
+        session.update(&ctx, commands, press, self.stage.glyph_scale);
         let is_settling = current_press.is_none() && session.parts.is_warm();
         if has_commands || session.solving.is_some() || session.needs_solve || session.is_moving || is_settling || self.stage.needs_fit {
             ctx.request_repaint();
