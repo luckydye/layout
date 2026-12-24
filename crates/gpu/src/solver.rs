@@ -948,12 +948,20 @@ impl GpuSolver {
         self.write(queue, Table::FlowPositions, items.start, cast_slice(&positions));
     }
 
-    /// Sets what is drawn of a part while animating. The solver does not look at it.
-    pub fn write_shown(&self, queue: &wgpu::Queue, key: NodeId, shown: &[f64]) {
-        let range = &self.slots[&key].ranges[Kind::Variables as usize];
-        assert_eq!(shown.len(), range.len(), "geometry belongs to another problem");
-        let words: Vec<u32> = shown.iter().map(|x| (*x as f32).to_bits()).collect();
-        self.write(queue, Table::Shown, range.start, &words);
+    /// Sets what is drawn of these parts while animating. The solver does not look at it.
+    pub fn write_shown(&self, queue: &wgpu::Queue, parts: &Parts, keys: impl Iterator<Item = NodeId>) {
+        let place = |key: NodeId| (self.slots[&key].ranges[Kind::Variables as usize].clone(), &parts.parts[&key].shown);
+        let mut places: Vec<(Range<usize>, &Vec<f64>)> = keys.map(place).collect();
+        places.sort_unstable_by_key(|(range, _)| range.start);
+        // Every write has a cost of its own, so parts that lie next to each other share one.
+        for run in places.chunk_by(|(a, _), (b, _)| a.end == b.start) {
+            let mut words: Vec<u32> = vec![];
+            for (range, shown) in run {
+                assert_eq!(shown.len(), range.len(), "geometry belongs to another problem");
+                words.extend(shown.iter().map(|x| (*x as f32).to_bits()));
+            }
+            self.write(queue, Table::Shown, run[0].0.start, &words);
+        }
     }
 
     /// Where the renderer finds what `write_shown` wrote, in pairs.

@@ -123,6 +123,11 @@ impl Stage {
         Stage { pan: Vec2::ZERO, zoom: 1.0, drag: None, landing: None, needs_fit: true, mode: None, shows_constraints: true, shows_outliner: false }
     }
 
+    /// The element that is being moved or resized.
+    pub fn held(&self) -> Option<NodeId> {
+        self.drag.filter(|drag| matches!(drag.grip, Grip::Move | Grip::Resize(_))).map(|drag| drag.id)
+    }
+
     /// Glyphs are rasterised at powers of the square root of two, so zooming rarely rebuilds them.
     pub fn glyph_scale(&self) -> f32 {
         2.0_f32.powf((self.zoom.log2() * 2.0).ceil() * 0.5).clamp(0.25, 8.0)

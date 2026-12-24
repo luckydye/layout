@@ -103,7 +103,7 @@ impl eframe::App for Playground {
             };
             Session::new(&ctx, gpu, 1.0)
         });
-        session.receive();
+        session.receive(self.stage.held());
         let mut commands = vec![];
         // Escape has already left the field by now, and should do nothing else.
         if !self.was_editing || self.stage.mode == Some(Mode::Text) {

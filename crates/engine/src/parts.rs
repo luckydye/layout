@@ -39,7 +39,8 @@ impl Part {
     ///
     /// The layout itself never depends on the motion. The left and top edges of an element move relative to
     /// its parent and the others relative to those, so content travels along with whatever contains it.
-    pub fn advance(&mut self, document: &Document, dt: f64) -> bool {
+    /// `held` is in the hand of the user and does not lag behind.
+    pub fn advance(&mut self, document: &Document, dt: f64, held: Option<NodeId>) -> bool {
         if self.shown == self.geometry {
             return false;
         }
@@ -50,6 +51,11 @@ impl Part {
         for id in self.lowered.roots.iter().flat_map(|root| document.subtree(*root)) {
             let element = document.element(id);
             let (base, parent) = (index[&id] * 4, element.parent.map(|parent| index[&parent] * 4));
+            if held == Some(id) {
+                // `shown` starts as the layout, so its edges are there already.
+                self.velocity[base..base + 4].fill(0.0);
+                continue;
+            }
             let inertia = element.material.mass / (dt * dt);
             let decay = (-element.material.damping * dt).exp();
             for edge in 0..4 {

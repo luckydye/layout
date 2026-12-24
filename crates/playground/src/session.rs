@@ -222,7 +222,7 @@ impl Session {
             selection: vec![],
             clipboard: None,
             backend: Backend::Gpu,
-            is_animated: false,
+            is_animated: true,
             is_moving: false,
             refusal: None,
             parts: Parts::default(),
@@ -750,9 +750,8 @@ impl Session {
 
     /// Uploads what is shown of these parts. The solver gets those that are waiting later, see `send`.
     pub fn show(&self, keys: impl Iterator<Item = NodeId>) {
-        for key in keys.filter(|key| !self.waiting.added.contains(key)) {
-            self.solver.write_shown(&self.gpu.queue, key, &self.parts.parts[&key].shown);
-        }
+        let uploaded = keys.filter(|key| !self.waiting.added.contains(key));
+        self.solver.write_shown(&self.gpu.queue, &self.parts, uploaded);
     }
 
     /// Solves everything that changed. `receive` gets the result of the GPU.
@@ -781,8 +780,8 @@ impl Session {
     }
 
     /// Takes the result of the GPU if it is there, and moves on what is animated. Call once per frame, before
-    /// anything looks at the layout.
-    pub fn receive(&mut self) {
+    /// anything looks at the layout. `held` is the element that follows the pointer.
+    pub fn receive(&mut self, held: Option<NodeId>) {
         if let Some(start) = self.solving
             && let Some(solved) = self.solver.advance(&self.gpu.device, &self.gpu.queue, &self.gpu.solver)
         {
@@ -792,7 +791,7 @@ impl Session {
         if self.is_animated {
             let mut moved = vec![];
             for (key, part) in &mut self.parts.parts {
-                if part.advance(&self.document, FRAME_TIME) {
+                if part.advance(&self.document, FRAME_TIME, held) {
                     moved.push(*key);
                 }
             }
@@ -804,6 +803,7 @@ impl Session {
     pub fn finish(&mut self, solved: Solved, start: Instant) {
         self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
         self.report = solved.report;
+        let mut placed = vec![];
         for (key, (x, forces)) in self.report.solved.iter().zip(solved.geometry) {
             // Replaced by an edit since the solve started, so this belongs to a part that is gone.
             if self.waiting.removed.contains(key) {
@@ -811,11 +811,9 @@ impl Session {
             }
             let part = self.parts.parts.get_mut(key).expect("only removed parts are gone");
             (part.state.x, part.geometry, part.forces) = (x.clone(), x, forces);
-            if !self.is_animated {
+            if !self.is_animated || !part.is_placed {
                 part.arrive();
-            } else if !part.is_placed {
-                part.arrive();
-                self.solver.write_shown(&self.gpu.queue, *key, &part.shown);
+                placed.push(*key);
             }
             self.conflicts.retain(|conflict| conflict.part != *key);
             // With other values than those that were solved for, nothing can be said about conflicts.
@@ -824,6 +822,9 @@ impl Session {
             }
         }
         self.conflicts.sort_by(|a, b| b.error.total_cmp(&a.error));
+        if self.is_animated {
+            self.show(placed.into_iter());
+        }
     }
 
     /// Left, top, right, bottom in world units.
