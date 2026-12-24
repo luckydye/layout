@@ -2,7 +2,7 @@
 
 **A layout engine designed for editing, like Figma's auto layout.** A research prototype.
 
-![A design made of rows, columns, grids and free constraints, resolved by the engine](docs/figures/showcase.png)
+![The playground: the outliner, a design with a selected element, and its Design card](docs/figures/showcase.png)
 
 Most layout engines are built to lay out a finished document. In an editor the document never is:
 every pointer move is a new layout, elements are dragged in and out of containers, and people mix

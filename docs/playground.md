@@ -4,7 +4,7 @@
 cargo run --release -p playground
 ```
 
-![The Design card of a selected element](figures/editing.png)
+![The Design card of a selected element](figures/showcase.png)
 
 Click an element to select it, then pick what to edit from the bar above it or press its key. Only
 one card is open at a time.
