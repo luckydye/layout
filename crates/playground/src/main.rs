@@ -124,7 +124,7 @@ impl eframe::App for Playground {
         self.stage.needs_fit |= commands.iter().any(|command| matches!(command, Command::LoadScene(_)));
         session.update(&ctx, commands, press, self.stage.glyph_scale());
         let is_settling = current_press.is_none() && session.parts.is_warm();
-        if has_commands || session.solving.is_some() || session.needs_solve || is_settling || self.stage.needs_fit {
+        if has_commands || session.solving.is_some() || session.needs_solve || session.is_moving || is_settling || self.stage.needs_fit {
             ctx.request_repaint();
         }
     }

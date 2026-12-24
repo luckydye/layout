@@ -1,4 +1,4 @@
-//! Draws a render graph from the solver's buffers. No geometry passes through the CPU.
+//! Draws a render graph from the solver's buffers. Only animated geometry passes through the CPU.
 
 use crate::solver::{Buffer, GpuSolver, Kind, Slot};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
@@ -32,7 +32,8 @@ pub struct Camera {
     pub pan: [f32; 2],
     pub size: [f32; 2],
     pub zoom: f32,
-    pub pad: f32,
+    /// `GpuSolver::shown_at` while animating, or `NONE` to draw the layout itself.
+    pub shown_at: u32,
 }
 
 /// A glyph relative to the top left of its word, in world units.
@@ -145,7 +146,7 @@ impl RenderPipelines {
         let mut draw_entries = vec![
             buffer(0, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BufferBindingType::Uniform),
             buffer(1, wgpu::ShaderStages::VERTEX_FRAGMENT, read_only),
-            buffer(2, wgpu::ShaderStages::VERTEX, read_only),
+            buffer(2, wgpu::ShaderStages::VERTEX_FRAGMENT, read_only),
             buffer(3, wgpu::ShaderStages::VERTEX_FRAGMENT, read_only),
         ];
         let texture = |binding| wgpu::BindGroupLayoutEntry {

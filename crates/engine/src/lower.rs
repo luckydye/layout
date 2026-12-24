@@ -128,11 +128,11 @@ pub struct Guides {
 }
 
 impl Guides {
-    pub fn add(&mut self, element: &Element, problem: &mut Problem) -> NodeId {
+    pub fn add(&mut self, problem: &mut Problem) -> NodeId {
         let id = self.next;
         self.next += 1;
         if !self.exist {
-            problem.add_node(id, [0.0; 4], element.material.mass, element.material.damping);
+            problem.add_node(id, [0.0; 4]);
         }
         id
     }
@@ -248,7 +248,7 @@ pub fn lower_part(document: &Document, roots: &[NodeId], constraints: &[Constrai
     let mut out = Lowered { roots: roots.to_vec(), ..Lowered::default() };
     for (id, element) in elements() {
         check_element(document, element).unwrap_or_else(|reason| panic!("{reason}"));
-        out.problem.add_node(*id, starting_rect(element), element.material.mass, element.material.damping);
+        out.problem.add_node(*id, starting_rect(element));
     }
     let mut guides = Guides { next: FIRST_GUIDE, exist: false };
     for (id, element) in elements() {
@@ -274,7 +274,7 @@ pub fn lower_share(document: &Document, element: &Element, guides: &mut Guides, 
     let materials = || element.children.iter().map(|child| document.element(*child).material);
     let expansion = materials().map(|material| material.expansion).sum();
     let compliance = materials().map(|material| material.compliance).sum();
-    add_share(element, [expansion, compliance], guides, &mut out.problem);
+    add_share([expansion, compliance], guides, &mut out.problem);
 }
 
 pub fn lower_element(
@@ -321,10 +321,6 @@ pub fn affected_by(document: &Document, id: NodeId) -> Vec<NodeId> {
 /// `None` if the edit changed the structure and the document has to be lowered again.
 pub fn relower(document: &Document, shaper: &dyn Shaper, lowered: &mut Lowered, id: NodeId) -> Option<Vec<Range<usize>>> {
     let node = lowered.problem.index[&id] * 4;
-    let material = document.element(id).material;
-    if lowered.problem.mass[node] != material.mass || lowered.problem.damping[node] != material.damping {
-        return None;
-    }
     lowered.problem.initial[node..node + 4].copy_from_slice(&starting_rect(document.element(id)));
     let mut scratch = Lowered::default();
     let mut changed = vec![];
@@ -394,8 +390,8 @@ pub fn patch(lowered: &mut Lowered, old: &Block, scratch: &Lowered, new: &Block)
 /// Adds a guide whose width is the space handed out per unit of expansion, and whose height is the
 /// space taken per unit of compliance. All children of a container follow the same share.
 /// `totals` are the summed expansion and compliance, so the pull is the same for any child count.
-pub fn add_share(element: &Element, totals: [f64; 2], guides: &mut Guides, problem: &mut Problem) -> NodeId {
-    let node = guides.add(element, problem);
+pub fn add_share(totals: [f64; 2], guides: &mut Guides, problem: &mut Problem) -> NodeId {
+    let node = guides.add(problem);
     for axis in Axis::BOTH {
         let mut size = |relation, strength| {
             problem.add(Constraint { rule: Rule::Extent { node, axis, value: 0.0, relation }, strength });
@@ -764,13 +760,13 @@ pub fn lower_grid(
     // Guide i spans column i horizontally and row i vertically.
     let guide = guides.next;
     for _ in 0..columns.len().max(row_count) {
-        guides.add(element, problem);
+        guides.add(problem);
     }
 
     for (axis, tracks) in [(Axis::X, columns), (Axis::Y, &rows)] {
         let fractions: f64 = tracks.iter().map(|track| if let Track::Fr(share) = track { *share } else { 0.0 }).sum();
         let has_fractions = fractions > 0.0;
-        let share = has_fractions.then(|| add_share(element, [fractions, 0.0], guides, problem));
+        let share = has_fractions.then(|| add_share([fractions, 0.0], guides, problem));
         for (i, track) in tracks.iter().enumerate() {
             let node = guide + i as NodeId;
             let mut size = |value, relation, strength| {

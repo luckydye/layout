@@ -9,7 +9,6 @@ struct Config {
     softening: f32,
     tolerance: f32,
     round_tolerance: f32,
-    time_step: f32,
     regularisation: f32,
     // Always 0. The compiler cannot know, so it cannot simplify rounding errors away.
     zero: u32,
@@ -31,7 +30,6 @@ struct Config {
     awake_at: u32,
     levels_at: u32,
     max_steps: u32,
-    pad: u32,
 }
 
 struct Row {
@@ -64,13 +62,7 @@ struct RowState {
 
 struct Body {
     x: Wide,
-    previous: Wide,
     change: Wide,
-    goal: Wide,
-    mass: f32,
-    damping: f32,
-    weight: f32,
-    pad: f32,
 }
 
 struct Island {
@@ -234,29 +226,6 @@ fn begin(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-fn begin_body(i: u32) {
-    let body = bodies[i];
-    let dt = config.time_step;
-    if dt > 0.0 {
-        let velocity = multiply(add(body.x, -body.previous), wide(exp(-body.damping * dt)));
-        bodies[i].goal = add(body.x, velocity);
-        bodies[i].weight = body.mass / (dt * dt);
-    } else {
-        bodies[i].goal = body.x;
-        bodies[i].weight = 0.0;
-    }
-    bodies[i].previous = body.x;
-}
-
-// Compact islands do this themselves.
-@compute @workgroup_size(64)
-fn begin_bodies(@builtin(global_invocation_id) id: vec3<u32>) {
-    let variable = range.start + id.x;
-    if id.x < range.count && plan[config.islands_at + plan[config.variable_island_at + variable] * ISLAND_WORDS + 2u] == 0u {
-        begin_body(variable);
-    }
-}
-
 struct Chunk { island: u32, row: u32, row_end: u32, variable: u32, variable_end: u32, }
 
 fn chunk_at(index: u32) -> Chunk {
@@ -388,13 +357,8 @@ fn factorise_entry(index: u32) {
     let variable = plan[entry + 6u];
     let is_force = plan[entry + 7u] == 1u;
     var value = wide(0.0);
-    if variable != NONE {
-        let body = bodies[variable];
-        if is_force {
-            value = multiply(add(body.goal, -body.x), wide(body.weight));
-        } else {
-            value = exact_sum(body.weight, config.regularisation);
-        }
+    if variable != NONE && !is_force {
+        value = wide(config.regularisation);
     }
     for (var i = plan[entry + 4u]; i < plan[entry + 5u]; i++) {
         value = add(value, values[plan[config.partials_at + i]]);
@@ -519,13 +483,8 @@ fn row_energy_slope(i: u32, length: Wide) -> Wide {
 }
 
 fn body_energy_slope(i: u32, length: Wide) -> Wide {
-    let body = bodies[i];
-    let moved = multiply(body.change, length);
-    var force = multiply(moved, wide(config.regularisation));
-    if body.weight > 0.0 {
-        force = add(force, multiply(add(add(body.x, moved), -body.goal), wide(body.weight)));
-    }
-    return multiply(force, body.change);
+    let change = bodies[i].change;
+    return multiply(multiply(multiply(change, length), wide(config.regularisation)), change);
 }
 
 // Slope of the energy along the step at every probed length.
@@ -698,9 +657,6 @@ fn settle(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     let row_end = plan[table + 4u];
     let variable_start = plan[table + 5u];
     let variable_end = plan[table + 6u];
-    for (var i = variable_start + lane; i < variable_end; i += LANES) {
-        begin_body(variable_at(i));
-    }
     if lane == 0u {
         current = Island(0u, 1u, 0u, 1.0, 0.0, 1.0);
     }
@@ -778,7 +734,7 @@ fn settle(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
                     let variable = variable_at(i);
                     let change = bodies[variable].change.x;
                     sum = add(sum, body_energy_slope(variable, length));
-                    curvature += change * change * (bodies[variable].weight + config.regularisation);
+                    curvature += change * change * config.regularisation;
                 }
                 partial_sums[lane] = sum;
                 partial_curvatures[lane] = curvature;

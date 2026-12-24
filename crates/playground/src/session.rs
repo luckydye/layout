@@ -189,8 +189,8 @@ pub struct Session {
     pub needs_solve: bool,
     /// Whether trees were added, removed or put in another order since the last `redraw`.
     pub needs_redraw: bool,
-    /// Time step and start of the solve the GPU is working on.
-    pub solving: Option<(Option<f64>, Instant)>,
+    /// Start of the solve the GPU is working on.
+    pub solving: Option<Instant>,
     pub report: Report,
     /// Until the result was back, which on the GPU takes at least until the next frame.
     pub solve_ms: f64,
@@ -300,13 +300,16 @@ impl Session {
     /// Gives the solver everything that has changed, and lets it start. It must have finished before.
     pub fn send(&mut self, ctx: &Context, press: Option<f64>, glyph_scale: f32) {
         // Between edits the layout must not depend on how it came about.
-        let is_settling = press.is_none() && !(self.is_animated && self.needs_solve) && self.parts.is_warm();
+        let is_settling = press.is_none() && self.parts.is_warm();
         if is_settling {
             let restarted = self.parts.restart(&self.document);
             self.waiting.extend(restarted);
         }
         let changes = std::mem::take(&mut self.waiting);
         self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, &changes);
+        if self.is_animated {
+            self.show(changes.added.iter().copied());
+        }
         // They may be somewhere else in the solver, or have other words.
         for key in changes.added.iter().chain(&changes.revalued) {
             for root in &self.parts.parts[key].lowered.roots {
@@ -320,7 +323,7 @@ impl Session {
         }
         if self.needs_solve || is_settling {
             self.needs_solve = false;
-            self.solve((self.is_animated && !is_settling).then_some(FRAME_TIME));
+            self.solve();
         }
     }
 
@@ -474,7 +477,12 @@ impl Session {
                 self.backend = backend;
                 self.needs_solve = true;
             }
-            Command::SetAnimated(is_animated) => self.is_animated = is_animated,
+            Command::SetAnimated(is_animated) => {
+                self.is_animated = is_animated;
+                self.is_moving = false;
+                self.parts.parts.values_mut().for_each(Part::arrive);
+                self.show(self.parts.parts.keys().copied());
+            }
             Command::Undo => {
                 if let Some(document) = self.undo.pop() {
                     let undone = self.restore(document);
@@ -740,9 +748,15 @@ impl Session {
         self.needs_redraw = false;
     }
 
-    /// Advances by a time step, or all the way to rest without one. `receive` gets the result of the GPU.
-    pub fn solve(&mut self, time_step: Option<f64>) {
-        let settings = Settings { time_step, ..Settings::REST };
+    /// Uploads what is shown of these parts. The solver gets those that are waiting later, see `send`.
+    pub fn show(&self, keys: impl Iterator<Item = NodeId>) {
+        for key in keys.filter(|key| !self.waiting.added.contains(key)) {
+            self.solver.write_shown(&self.gpu.queue, key, &self.parts.parts[&key].shown);
+        }
+    }
+
+    /// Solves everything that changed. `receive` gets the result of the GPU.
+    pub fn solve(&mut self) {
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let start = Instant::now();
         match self.backend {
@@ -750,53 +764,65 @@ impl Session {
                 let mut solved = Solved { report: Report { converged: true, ..Report::default() }, geometry: vec![] };
                 for (key, part) in &mut self.parts.parts {
                     let mut state = part.state.clone();
-                    let solution = solve(&part.lowered.problem, &part.plan, &mut state, settings);
-                    self.solver.write_geometry(queue, *key, &part.lowered.problem, &solution.x, &solution.flow_positions);
+                    let solution = solve(&part.lowered.problem, &part.plan, &mut state, Settings::REST);
+                    self.solver.write_geometry(queue, *key, &solution.x, &solution.flow_positions);
                     part.state.forces = state.forces;
                     solved.report.include(&solution.steps, solution.converged);
                     solved.report.solved.push(*key);
                     solved.geometry.push((solution.x, solution.forces));
                 }
-                self.finish(solved, time_step, start);
+                self.finish(solved, start);
             }
             Backend::Gpu => {
-                self.solver.set_time_step(queue, time_step);
                 self.solver.start(device, queue, &self.gpu.solver);
-                self.solving = Some((time_step, start));
+                self.solving = Some(start);
             }
         }
     }
 
-    /// Takes the result of the GPU if it is there. Call once per frame, before anything looks at the layout.
+    /// Takes the result of the GPU if it is there, and moves on what is animated. Call once per frame, before
+    /// anything looks at the layout.
     pub fn receive(&mut self) {
-        let Some((time_step, start)) = self.solving else { return };
-        if let Some(solved) = self.solver.advance(&self.gpu.device, &self.gpu.queue, &self.gpu.solver) {
+        if let Some(start) = self.solving
+            && let Some(solved) = self.solver.advance(&self.gpu.device, &self.gpu.queue, &self.gpu.solver)
+        {
             self.solving = None;
-            self.finish(solved, time_step, start);
+            self.finish(solved, start);
+        }
+        if self.is_animated {
+            let mut moved = vec![];
+            for (key, part) in &mut self.parts.parts {
+                if part.advance(&self.document, FRAME_TIME) {
+                    moved.push(*key);
+                }
+            }
+            self.is_moving = !moved.is_empty();
+            self.show(moved.into_iter());
         }
     }
 
-    pub fn finish(&mut self, solved: Solved, time_step: Option<f64>, start: Instant) {
+    pub fn finish(&mut self, solved: Solved, start: Instant) {
         self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
         self.report = solved.report;
-        let mut movement: f64 = 0.0;
         for (key, (x, forces)) in self.report.solved.iter().zip(solved.geometry) {
             // Replaced by an edit since the solve started, so this belongs to a part that is gone.
             if self.waiting.removed.contains(key) {
                 continue;
             }
             let part = self.parts.parts.get_mut(key).expect("only removed parts are gone");
-            movement = movement.max(largest_movement(&part.state.x, &x));
-            part.state.previous = std::mem::replace(&mut part.state.x, x.clone());
-            (part.geometry, part.forces) = (x, forces);
+            (part.state.x, part.geometry, part.forces) = (x.clone(), x, forces);
+            if !self.is_animated {
+                part.arrive();
+            } else if !part.is_placed {
+                part.arrive();
+                self.solver.write_shown(&self.gpu.queue, *key, &part.shown);
+            }
             self.conflicts.retain(|conflict| conflict.part != *key);
             // With other values than those that were solved for, nothing can be said about conflicts.
             if !self.waiting.revalued.contains(key) {
                 self.conflicts.extend(find_conflicts(*key, part));
             }
         }
-        self.is_moving = time_step.is_some() && movement > 0.02;
-        self.needs_solve |= self.is_moving;
         self.conflicts.sort_by(|a, b| b.error.total_cmp(&a.error));
     }
 
@@ -804,7 +830,7 @@ impl Session {
     pub fn rect(&self, id: NodeId) -> [f64; 4] {
         let part = self.parts.part_of(&self.document, id);
         let base = part.lowered.problem.index[&id] * 4;
-        part.geometry[base..base + 4].try_into().expect("four edges")
+        part.shown[base..base + 4].try_into().expect("four edges")
     }
 
     pub fn bounds(&self, ids: &[NodeId]) -> [f64; 4] {
@@ -817,7 +843,7 @@ impl Session {
     pub fn hit_test(&self, world: [f64; 2]) -> Option<NodeId> {
         paint_order(&self.document, &self.document.roots).iter().rev().find_map(|root| {
             let part = &self.parts.parts[&self.parts.keys[root]];
-            hit_test(&render_graph(&self.document, &part.lowered, *root), &part.geometry, world)
+            hit_test(&render_graph(&self.document, &part.lowered, *root), &part.shown, world)
         })
     }
 
@@ -1255,10 +1281,6 @@ pub fn outermost(document: &Document, ids: &[NodeId], picked: &[NodeId]) -> Vec<
 
 pub fn contains([left, top, right, bottom]: [f64; 4], [x, y]: [f64; 2]) -> bool {
     (left..=right).contains(&x) && (top..=bottom).contains(&y)
-}
-
-pub fn largest_movement(before: &[f64], after: &[f64]) -> f64 {
-    before.iter().zip(after).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
 }
 
 /// Required constraints that cannot all hold.

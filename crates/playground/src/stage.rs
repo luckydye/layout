@@ -6,6 +6,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
 use layout_engine::constraint::{Anchor, Axis, NodeId, Rule, Strength};
 use layout_engine::document::{Element, Extent, Hold, Role, tab_sequence};
+use layout_engine::problem::NONE;
 use layout_gpu::renderer::{Camera, Canvas, RenderPipelines, Scene};
 use std::sync::Arc;
 
@@ -169,7 +170,7 @@ impl Stage {
                 pan: (self.pan * scale).into(),
                 size: (area.size() * scale).into(),
                 zoom: self.zoom * scale,
-                pad: 0.0,
+                shown_at: if session.is_animated { session.solver.shown_at() } else { NONE },
             },
         );
         let size = [area.width(), area.height()].map(|length| (length * scale).round().max(1.0) as u32);

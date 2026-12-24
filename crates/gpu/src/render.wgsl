@@ -2,13 +2,7 @@
 
 struct Body {
     x: vec2<f32>,
-    previous: vec2<f32>,
     change: vec2<f32>,
-    goal: vec2<f32>,
-    mass: f32,
-    damping: f32,
-    weight: f32,
-    pad: f32,
 }
 
 struct Instance {
@@ -35,7 +29,8 @@ struct Camera {
     pan: vec2<f32>,
     size: vec2<f32>,
     zoom: f32,
-    pad: f32,
+    // Where animated edges start in `flow_positions`, or NONE to draw the layout itself.
+    shown_at: u32,
 }
 
 const NONE = 0xffffffffu;
@@ -51,6 +46,10 @@ const NONE = 0xffffffffu;
 
 // Left, top, right, bottom.
 fn rect_of(node: u32) -> vec4<f32> {
+    if camera.shown_at != NONE {
+        let at = camera.shown_at + node * 2u;
+        return vec4(flow_positions[at], flow_positions[at + 1u]);
+    }
     let n = node * 4u;
     return vec4(bodies[n].x.x, bodies[n + 1u].x.x, bodies[n + 2u].x.x, bodies[n + 3u].x.x);
 }

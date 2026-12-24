@@ -38,7 +38,6 @@ pub struct Config {
     pub softening: f32,
     pub tolerance: f32,
     pub round_tolerance: f32,
-    pub time_step: f32,
     pub regularisation: f32,
     pub zero: u32,
     pub assembly_at: u32,
@@ -58,7 +57,6 @@ pub struct Config {
     pub awake_at: u32,
     pub levels_at: u32,
     pub max_steps: u32,
-    pub pad: u32,
 }
 
 #[repr(C)]
@@ -92,13 +90,7 @@ pub struct RowState {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Body {
     pub x: Wide,
-    pub previous: Wide,
     pub change: Wide,
-    pub goal: Wide,
-    pub mass: f32,
-    pub damping: f32,
-    pub weight: f32,
-    pub pad: f32,
 }
 
 #[repr(C)]
@@ -132,7 +124,6 @@ impl IslandState {
 pub enum Phase {
     Begin,
     Settle,
-    BeginBodies,
     BreakLines,
     Measure,
     Factorise,
@@ -148,10 +139,9 @@ pub enum Phase {
 
 impl Phase {
     /// Entry point and how many scheduled items one workgroup takes.
-    pub const ALL: [(Phase, &'static str, usize); 14] = [
+    pub const ALL: [(Phase, &'static str, usize); 13] = [
         (Phase::Begin, "begin", 64),
         (Phase::Settle, "settle", 1),
-        (Phase::BeginBodies, "begin_bodies", 64),
         (Phase::BreakLines, "break_lines", 16),
         (Phase::Measure, "measure", 1),
         (Phase::Factorise, "factorise", 64),
@@ -292,10 +282,12 @@ pub enum Table {
     Flows,
     FlowItems,
     FlowPositions,
+    /// Pairs of edges like the flow positions, whose buffer it shares. Written by the host to animate.
+    Shown,
     IslandStates,
 }
 
-pub const TABLES: usize = 24;
+pub const TABLES: usize = 25;
 
 impl Table {
     /// Buffer, what it has one record for, and words per record.
@@ -323,6 +315,7 @@ impl Table {
         (Table::Flows, Buffer::Flows, Kind::Flows, FLOW_WORDS),
         (Table::FlowItems, Buffer::Flows, Kind::FlowItems, FLOW_ITEM_WORDS),
         (Table::FlowPositions, Buffer::FlowPositions, Kind::FlowItems, 2),
+        (Table::Shown, Buffer::FlowPositions, Kind::Variables, 1),
         (Table::IslandStates, Buffer::Control, Kind::Islands, size_of::<IslandState>() / 4),
     ];
 }
@@ -516,8 +509,8 @@ pub fn count_kinds(problem: &Problem, plan: &Plan) -> [usize; KINDS] {
     ]
 }
 
-/// The dispatches for the islands of a part that are not compact, as `(phase, range)`. The first one
-/// starts them, the others make one step.
+/// The dispatches for the islands of a part that are not compact, as `(phase, range)`. Together they
+/// make one step.
 pub fn wide_phases(plan: &Plan, ranges: &[Range<usize>; KINDS]) -> Vec<(Phase, Range<usize>)> {
     if plan.islands.iter().all(|island| island.is_compact) {
         return vec![];
@@ -525,7 +518,6 @@ pub fn wide_phases(plan: &Plan, ranges: &[Range<usize>; KINDS]) -> Vec<(Phase, R
     let all = |kind: Kind| ranges[kind as usize].clone();
     let within = |range: &Range<usize>, kind: Kind| all(kind).start + range.start..all(kind).start + range.end;
     let mut phases = vec![
-        (Phase::BeginBodies, all(Kind::Variables)),
         (Phase::BreakLines, all(Kind::Flows)),
         (Phase::Measure, all(Kind::Chunks)),
     ];
@@ -539,16 +531,8 @@ pub fn wide_phases(plan: &Plan, ranges: &[Range<usize>; KINDS]) -> Vec<(Phase, R
     phases
 }
 
-pub fn resting_bodies(problem: &Problem, x: &[f64]) -> Vec<Body> {
-    (0..x.len())
-        .map(|v| Body {
-            x: widen(x[v]),
-            previous: widen(x[v]),
-            mass: problem.mass[v] as f32,
-            damping: problem.damping[v] as f32,
-            ..Body::zeroed()
-        })
-        .collect()
+pub fn bodies_at(x: &[f64]) -> Vec<Body> {
+    x.iter().map(|x| Body { x: widen(*x), ..Body::zeroed() }).collect()
 }
 
 pub fn create_buffers(device: &wgpu::Device, sizes: [usize; 8]) -> Vec<wgpu::Buffer> {
@@ -602,7 +586,6 @@ impl GpuSolver {
             softening: settings.softening as f32,
             tolerance: (settings.tolerance as f32).max(TOLERANCE),
             round_tolerance: settings.round_tolerance as f32,
-            time_step: settings.time_step.map_or(0.0, |dt| dt as f32),
             regularisation: layout_engine::cpu::REGULARISATION as f32,
             max_steps: settings.max_steps as u32,
             ..Config::zeroed()
@@ -675,7 +658,7 @@ impl GpuSolver {
             let rows = gpu_rows(&part.problem.rows, self.config.softening, first(Kind::Variables), first(Kind::Rows));
             let (flows, flow_items) = flow_words(part.problem, &ranges);
             words[Table::Rows as usize].extend_from_slice(cast_slice(&rows));
-            words[Table::Bodies as usize].extend_from_slice(cast_slice(&resting_bodies(part.problem, part.x)));
+            words[Table::Bodies as usize].extend_from_slice(cast_slice(&bodies_at(part.x)));
             words[Table::Flows as usize].extend_from_slice(&flows);
             words[Table::FlowItems as usize].extend_from_slice(&flow_items);
             let phases = wide_phases(part.plan, &ranges);
@@ -781,12 +764,6 @@ impl GpuSolver {
         }
     }
 
-    pub fn set_time_step(&mut self, queue: &wgpu::Queue, time_step: Option<f64>) {
-        self.assert_idle();
-        self.config.time_step = time_step.map_or(0.0, |dt| dt as f32);
-        queue.write_buffer(&self.config_buffer, 0, bytes_of(&self.config));
-    }
-
     /// Uploads the given rows of a part that has the same structure, and all its line breaking input.
     /// Wakes the islands whose values differ from the last upload.
     pub fn update(&mut self, queue: &wgpu::Queue, key: NodeId, problem: &Problem, rows: &[Range<usize>]) {
@@ -826,9 +803,6 @@ impl GpuSolver {
 
     /// Uploads which compact islands to solve and returns their number.
     pub fn wake_islands(&mut self, queue: &wgpu::Queue) -> usize {
-        if self.config.time_step > 0.0 {
-            self.slots.values_mut().for_each(|slot| slot.is_awake.fill(true));
-        }
         let is_awake = |slot: &Slot, i: usize, is_compact: bool| slot.is_awake[i] && slot.is_compact[i] == is_compact;
         let list: Vec<u32> = self
             .slots
@@ -845,7 +819,7 @@ impl GpuSolver {
         list.len()
     }
 
-    /// Starts to solve all awake islands. Remembered forces and velocity carry over from the last solve.
+    /// Starts to solve all awake islands. Remembered forces carry over from the last solve.
     /// Nothing can be changed until `advance` returned the result, so it always belongs to the last upload.
     pub fn start(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) {
         self.assert_idle();
@@ -857,20 +831,18 @@ impl GpuSolver {
             ranges.resize(offset + RANGE_STRIDE, 0);
             (phase, range.len(), offset as u32)
         };
-        let (mut starts, mut step) = (vec![], vec![]);
+        let mut step = vec![];
         for slot in self.slots.values().filter(|slot| slot.is_wide_awake()) {
-            let mut phases = slot.phases.iter().map(|(phase, range)| place(*phase, range.clone()));
-            starts.extend(phases.next());
-            step.extend(phases);
+            step.extend(slot.phases.iter().map(|(phase, range)| place(*phase, range.clone())));
         }
+        let has_wide = !step.is_empty();
         step.push(place(Phase::Advance, 0..1));
 
         let mut encoder = device.create_command_encoder(&Default::default());
         let begin = [(Phase::Begin, TRACE_STEPS, 0), (Phase::Settle, compact, 0)];
         self.encode(&mut encoder, pipelines, &self.bind_group, &begin, 1);
-        let wide = (!starts.is_empty()).then(|| {
+        let wide = has_wide.then(|| {
             let bind_group = bind(device, pipelines, &create_ranges(device, &ranges), &self.config_buffer, &self.buffers);
-            self.encode(&mut encoder, pipelines, &bind_group, &starts, 1);
             WideSteps { bind_group, step, encoded: 0 }
         });
         let solved = self.slots.iter().filter(|(_, slot)| slot.is_awake.contains(&true)).map(|(key, _)| *key).collect();
@@ -963,7 +935,6 @@ impl GpuSolver {
         &mut self,
         queue: &wgpu::Queue,
         key: NodeId,
-        problem: &Problem,
         x: &[f64],
         flow_positions: &[[f64; 2]],
     ) {
@@ -972,9 +943,22 @@ impl GpuSolver {
         slot.is_awake.fill(true);
         let [variables, items] = [Kind::Variables, Kind::FlowItems].map(|kind| slot.ranges[kind as usize].clone());
         assert_eq!(x.len(), variables.len(), "geometry belongs to another problem");
-        self.write(queue, Table::Bodies, variables.start, cast_slice(&resting_bodies(problem, x)));
+        self.write(queue, Table::Bodies, variables.start, cast_slice(&bodies_at(x)));
         let positions: Vec<[f32; 2]> = flow_positions.iter().map(|p| p.map(|v| v as f32)).collect();
         self.write(queue, Table::FlowPositions, items.start, cast_slice(&positions));
+    }
+
+    /// Sets what is drawn of a part while animating. The solver does not look at it.
+    pub fn write_shown(&self, queue: &wgpu::Queue, key: NodeId, shown: &[f64]) {
+        let range = &self.slots[&key].ranges[Kind::Variables as usize];
+        assert_eq!(shown.len(), range.len(), "geometry belongs to another problem");
+        let words: Vec<u32> = shown.iter().map(|x| (*x as f32).to_bits()).collect();
+        self.write(queue, Table::Shown, range.start, &words);
+    }
+
+    /// Where the renderer finds what `write_shown` wrote, in pairs.
+    pub fn shown_at(&self) -> u32 {
+        self.table_starts[Table::Shown as usize] as u32 / 2
     }
 
     /// Copies the bodies and row states of the given parts, if there are any.

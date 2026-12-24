@@ -12,12 +12,10 @@ pub struct Settings {
     pub softening: f64,
     /// Movement below which a round ends: forces are remembered and lines are broken again.
     pub round_tolerance: f64,
-    /// Seconds to advance. `None` solves for the resting layout.
-    pub time_step: Option<f64>,
 }
 
 impl Settings {
-    pub const REST: Settings = Settings { max_steps: 200, tolerance: 1e-6, softening: 1e-3, round_tolerance: 1e-1, time_step: None };
+    pub const REST: Settings = Settings { max_steps: 200, tolerance: 1e-6, softening: 1e-3, round_tolerance: 1e-1 };
 }
 
 /// Curvature added to every variable so unconstrained ones stay where they are.
@@ -26,20 +24,18 @@ pub const REGULARISATION: f64 = 1e-9;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub x: Vec<f64>,
-    /// Positions one time step earlier.
-    pub previous: Vec<f64>,
     /// Force of every row at the end of the last round.
     pub forces: Vec<f64>,
 }
 
 impl State {
     pub fn new(problem: &Problem) -> State {
-        State { x: problem.initial.clone(), previous: problem.initial.clone(), forces: vec![0.0; problem.rows.len()] }
+        State { x: problem.initial.clone(), forces: vec![0.0; problem.rows.len()] }
     }
 
-    /// Starts at rest with the given geometry.
+    /// Starts from the given geometry.
     pub fn at(problem: &Problem, x: Vec<f64>) -> State {
-        State { previous: x.clone(), x, ..State::new(problem) }
+        State { x, ..State::new(problem) }
     }
 }
 
@@ -132,16 +128,6 @@ pub fn solve(problem: &Problem, plan: &Plan, state: &mut State, settings: Settin
     };
     let mut values = vec![0.0; plan.entries.len()];
     let mut change = vec![0.0; count];
-    let inertia: Vec<(f64, f64)> = (0..count)
-        .map(|v| match settings.time_step {
-            None => (0.0, 0.0),
-            Some(dt) => {
-                let velocity = (state.x[v] - state.previous[v]) * (-problem.damping[v] * dt).exp();
-                (problem.mass[v] / (dt * dt), state.x[v] + velocity)
-            }
-        })
-        .collect();
-    let start = state.x.clone();
 
     let respond = |i: usize, error: f64, remembered: f64| {
         let row = &problem.rows[i];
@@ -197,14 +183,7 @@ pub fn solve(problem: &Problem, plan: &Plan, state: &mut State, settings: Settin
                 continue;
             }
             let source = if entry.is_force { &forces } else { &stiffness };
-            let mut value = 0.0;
-            if let Some(v) = entry.variable {
-                let (weight, goal) = inertia[v as usize];
-                value += match entry.is_force {
-                    true => weight * (goal - state.x[v as usize]),
-                    false => weight + REGULARISATION,
-                };
-            }
+            let mut value = if entry.variable.is_some() && !entry.is_force { REGULARISATION } else { 0.0 };
             for partial in &plan.partials[entry.partials.clone()] {
                 value += values[*partial as usize];
             }
@@ -245,12 +224,7 @@ pub fn solve(problem: &Problem, plan: &Plan, state: &mut State, settings: Settin
                     .iter()
                     .map(|(r, slope)| -respond(*r, errors[*r] + t * slope, state.forces[*r]).0 * slope)
                     .sum();
-                let bodies: f64 = variables()
-                    .map(|v| {
-                        let pull = inertia[v].0 * (state.x[v] + t * change[v] - inertia[v].1);
-                        (pull + REGULARISATION * t * change[v]) * change[v]
-                    })
-                    .sum();
+                let bodies: f64 = variables().map(|v| REGULARISATION * t * change[v] * change[v]).sum();
                 rows + bodies
             };
             let mut length = 1.0;
@@ -277,7 +251,6 @@ pub fn solve(problem: &Problem, plan: &Plan, state: &mut State, settings: Settin
         solution.converged = is_done.iter().all(|done| *done);
     }
     solution.forces = forces;
-    state.previous = start;
     solution.x = state.x.clone();
     solution
 }

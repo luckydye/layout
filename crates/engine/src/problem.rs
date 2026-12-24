@@ -65,8 +65,6 @@ pub struct Problem {
     pub index: HashMap<NodeId, usize>,
     pub nodes: Vec<NodeId>,
     pub initial: Vec<f64>,
-    pub mass: Vec<f64>,
-    pub damping: Vec<f64>,
     pub rows: Vec<Row>,
     /// The constraint each row came from.
     pub row_constraint: Vec<usize>,
@@ -81,12 +79,10 @@ impl Problem {
         [base, base + 2]
     }
 
-    pub fn add_node(&mut self, id: NodeId, rect: [f64; 4], mass: f64, damping: f64) {
+    pub fn add_node(&mut self, id: NodeId, rect: [f64; 4]) {
         assert!(self.index.insert(id, self.nodes.len()).is_none(), "node {id} added twice");
         self.nodes.push(id);
         self.initial.extend(rect);
-        self.mass.extend([mass; 4]);
-        self.damping.extend([damping; 4]);
     }
 
     /// Appends the rows of a constraint and returns the index of the first one.
@@ -173,8 +169,6 @@ impl Problem {
     /// Whether a plan and solver built for `other` can be reused with the values of `self`.
     pub fn has_structure_of(&self, other: &Problem) -> bool {
         self.nodes == other.nodes
-            && self.mass == other.mass
-            && self.damping == other.damping
             && self.rows.len() == other.rows.len()
             && self.rows.iter().zip(&other.rows).all(|(a, b)| a.has_structure_of(b))
             && self.flows.len() == other.flows.len()

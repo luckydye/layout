@@ -16,11 +16,68 @@ pub struct Part {
     pub plan: Arc<Plan>,
     /// Where the next solve starts.
     pub state: State,
-    /// Where the last solve ended, or the start if there was none. This is what is on the screen.
+    /// Where the last solve ended, or the start if there was none.
     pub geometry: Vec<f64>,
+    /// What is on the screen. While animating, it moves towards `geometry`.
+    pub shown: Vec<f64>,
+    /// How far each edge of `shown` moved in the last time step, relative to its frame.
+    pub velocity: Vec<f64>,
+    /// Whether it had a place on the screen before it was solved, from which it can move.
+    pub is_placed: bool,
     pub forces: Vec<f64>,
     /// Whether the state goes back to an earlier layout, and with it to the edits that led there.
     pub is_warm: bool,
+}
+
+/// Force per pixel that pulls what is shown towards the layout.
+pub const PULL: f64 = 1.0;
+/// Distance in pixels from which on a motion has ended.
+pub const ARRIVED: f64 = 0.01;
+
+impl Part {
+    /// Moves what is shown towards the layout for `dt` seconds. Returns whether anything moved.
+    ///
+    /// The layout itself never depends on the motion. The left and top edges of an element move relative to
+    /// its parent and the others relative to those, so content travels along with whatever contains it.
+    pub fn advance(&mut self, document: &Document, dt: f64) -> bool {
+        if self.shown == self.geometry {
+            return false;
+        }
+        // Guides are not drawn.
+        let mut shown = self.geometry.clone();
+        let index = &self.lowered.problem.index;
+        // Parents come before their children, so the frame has moved already.
+        for id in self.lowered.roots.iter().flat_map(|root| document.subtree(*root)) {
+            let element = document.element(id);
+            let (base, parent) = (index[&id] * 4, element.parent.map(|parent| index[&parent] * 4));
+            let inertia = element.material.mass / (dt * dt);
+            let decay = (-element.material.damping * dt).exp();
+            for edge in 0..4 {
+                let v = base + edge;
+                let frame = if edge < 2 { parent.map(|parent| parent + edge) } else { Some(v - 2) };
+                let relative = |x: &[f64]| x[v] - frame.map_or(0.0, |frame| x[frame]);
+                let (from, to) = (relative(&self.shown), relative(&self.geometry));
+                let goal = from + self.velocity[v] * decay;
+                let now = (inertia * goal + PULL * to) / (inertia + PULL);
+                self.velocity[v] = now - from;
+                shown[v] = now + frame.map_or(0.0, |frame| shown[frame]);
+            }
+        }
+        self.shown = shown;
+        let has_arrived = std::iter::zip(&self.shown, &self.geometry).all(|(a, b)| (a - b).abs() < ARRIVED)
+            && self.velocity.iter().all(|velocity| velocity.abs() < ARRIVED);
+        if has_arrived {
+            self.arrive();
+        }
+        true
+    }
+
+    /// Shows the layout without moving there.
+    pub fn arrive(&mut self) {
+        self.shown.clone_from(&self.geometry);
+        self.velocity.fill(0.0);
+        self.is_placed = true;
+    }
 }
 
 /// Everything a plan is made from.
@@ -109,10 +166,11 @@ impl Parts {
         };
         let mut old: BTreeMap<NodeId, Part> = self.parts.extract_if(.., |key, part| !is_current(key, part)).collect();
         // Elements stay where they are, also when they move to another part.
-        let mut places: HashMap<NodeId, [f64; 4]> = HashMap::new();
+        let mut places: HashMap<NodeId, [[f64; 4]; 2]> = HashMap::new();
         for part in old.values() {
             for (node, id) in part.lowered.problem.nodes.iter().enumerate().filter(|(_, id)| **id < FIRST_GUIDE) {
-                places.insert(*id, std::array::from_fn(|edge| part.geometry[node * 4 + edge]));
+                let place = |x: &[f64]| std::array::from_fn(|edge| x[node * 4 + edge]);
+                places.insert(*id, [place(&part.geometry), place(&part.shown)]);
             }
         }
 
@@ -131,16 +189,28 @@ impl Parts {
             }
             let plan = self.plans.entry(Structure::of(&lowered.problem)).or_insert_with(|| Arc::new(Plan::new(&lowered.problem)));
             let mut x = estimate(document, &lowered);
+            let mut shown = x.clone();
             let mut is_warm = false;
             for (node, id) in lowered.problem.nodes.iter().enumerate() {
-                if let Some(place) = places.get(id) {
-                    x[node * 4..node * 4 + 4].copy_from_slice(place);
+                if let Some([solved, seen]) = places.get(id) {
+                    x[node * 4..node * 4 + 4].copy_from_slice(solved);
+                    shown[node * 4..node * 4 + 4].copy_from_slice(seen);
                     is_warm = true;
                 }
             }
             let geometry = x.clone();
             let state = State::at(&lowered.problem, x);
-            let part = Part { geometry, forces: vec![0.0; lowered.problem.rows.len()], plan: plan.clone(), state, lowered, is_warm };
+            let part = Part {
+                geometry,
+                velocity: vec![0.0; shown.len()],
+                shown,
+                is_placed: is_warm,
+                forces: vec![0.0; lowered.problem.rows.len()],
+                plan: plan.clone(),
+                state,
+                lowered,
+                is_warm,
+            };
             self.parts.insert(key, part);
             changes.added.insert(key);
         }

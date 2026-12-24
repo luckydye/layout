@@ -79,6 +79,8 @@ text and wrapping containers are broken again at the start of a round.
 - Changing a value, such as the width of an element, compiles only the constraints around it.
 - The factorisation schedule depends on structure only, so dragging and resizing reuse it. Parts of
   equal structure, such as cards on a board, share one.
+- Animation happens after solving: what is drawn moves towards the finished layout with mass and damping, so
+  it cannot change the result.
 - New documents start from a rough two-pass layout. It saves most of the steps.
 
 ## Results
