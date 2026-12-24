@@ -6,7 +6,7 @@ use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::scenes;
-use layout_gpu::solver::{GpuSolver, Pipelines, Upload};
+use layout_gpu::solver::{GpuSolver, Pipelines, Solved, Upload};
 
 #[test]
 fn gpu_matches_reference() {
@@ -33,9 +33,9 @@ fn gpu_matches_reference() {
         let mut solver = GpuSolver::new(&device, &pipelines, Settings::REST);
         let upload = Upload { key: 0, problem: &problem, plan: &plan, x: &start };
         solver.edit(&device, &queue, &pipelines, &[], &[upload]);
-        let report = solver.solve(&device, &queue, &pipelines);
+        let Solved { report, geometry } = solver.solve(&device, &queue, &pipelines);
         assert!(report.converged, "{name}: the GPU did not converge");
-        let (geometry, _) = &solver.read(&device, &queue, &[0])[0];
+        let (geometry, _) = &geometry[0];
         for id in document.elements.keys() {
             let base = problem.index[id] * 4;
             for v in base..base + 4 {

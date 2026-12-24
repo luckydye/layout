@@ -153,7 +153,8 @@ impl Stage {
         let area = ui.available_rect_before_wrap();
         // Not focusable: the canvas would take the keys that switch modes.
         let response = ui.allocate_rect(area, Sense::CLICK | Sense::DRAG);
-        if self.needs_fit {
+        // A new scene is only a rough estimate until it is solved.
+        if self.needs_fit && session.solving.is_none() {
             self.fit(area, session.bounds(&session.document.roots));
         }
         self.navigate(ui, area, &response);
@@ -167,9 +168,8 @@ impl Stage {
             Camera {
                 pan: (self.pan * scale).into(),
                 size: (area.size() * scale).into(),
-                pointer: [0.0; 2],
                 zoom: self.zoom * scale,
-                instances: 0,
+                pad: 0.0,
             },
         );
         let size = [area.width(), area.height()].map(|length| (length * scale).round().max(1.0) as u32);

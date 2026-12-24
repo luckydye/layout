@@ -7,7 +7,7 @@ use layout_engine::document::{Document, Element, Extent, Preferred};
 use layout_engine::lower::{FIRST_GUIDE, FixedWidthShaper};
 use layout_engine::parts::{Changes, Parts};
 use layout_engine::scenes::{board, chain};
-use layout_gpu::solver::{GpuSolver, Pipelines, Report};
+use layout_gpu::solver::{GpuSolver, Pipelines, Report, Solved};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -53,8 +53,7 @@ fn main() {
 
     let mut solve = |label: &str, parts: &mut Parts, changes: &Changes, compile_ms: f64| {
         let (upload_ms, _) = milliseconds(|| solver.apply(&device, &queue, &pipelines, parts, changes));
-        let (gpu_ms, report) = milliseconds(|| solver.solve(&device, &queue, &pipelines));
-        let (read_ms, solved) = milliseconds(|| solver.read(&device, &queue, &report.solved));
+        let (gpu_ms, Solved { report, geometry: solved }) = milliseconds(|| solver.solve(&device, &queue, &pipelines));
         let mut reference = Report { converged: true, ..Report::default() };
         let mut difference: f64 = 0.0;
         let mut cpu_ms = 0.0;
@@ -72,7 +71,7 @@ fn main() {
             format!("{} steps{}", report.steps.len(), if report.converged { "" } else { ", not converged" })
         };
         println!(
-            "  {label:<12} compile {compile_ms:>6.2} ms   upload {upload_ms:>5.2} ms   gpu {gpu_ms:>6.2} ms ({})   read {read_ms:>5.2} ms   cpu {cpu_ms:>7.1} ms ({})   difference {difference:.4} px",
+            "  {label:<12} compile {compile_ms:>6.2} ms   upload {upload_ms:>5.2} ms   gpu {gpu_ms:>6.2} ms ({})   cpu {cpu_ms:>7.1} ms ({})   difference {difference:.4} px",
             state(&report), state(&reference),
         );
     };

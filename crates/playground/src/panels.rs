@@ -948,7 +948,7 @@ pub fn solver(ui: &mut Ui, session: &Session) {
     egui::Grid::new("facts").num_columns(2).show(ui, |ui| {
         for (label, value) in [
             ("Steps", session.report.steps.len().to_string()),
-            ("Solve time", format!("{:.1} ms", session.solve_ms)),
+            ("Time to result", format!("{:.1} ms", session.solve_ms)),
             ("Worst violation", format!("{violation:.3} px")),
             ("Constraints", constraints.to_string()),
             ("Parallel levels", depth.to_string()),

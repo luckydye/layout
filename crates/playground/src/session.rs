@@ -9,11 +9,11 @@ use layout_engine::lower::{check, check_element, is_filled, lower_part, main_axi
 use layout_engine::parts::{Changes, Part, Parts};
 use layout_engine::plan::Plan;
 use layout_engine::problem::NONE;
-use layout_engine::render_graph::{paint_order, render_graph};
+use layout_engine::render_graph::{hit_test, paint_order, render_graph};
 use layout_engine::scenes::{SAND, scenes};
 use layout_engine::variables::{Property, Value, Variable, VariableId};
-use layout_gpu::renderer::{Camera, Picture, RenderPipelines, Scene};
-use layout_gpu::solver::{GpuSolver, Pipelines, Report};
+use layout_gpu::renderer::{Picture, RenderPipelines, Scene};
+use layout_gpu::solver::{GpuSolver, Pipelines, Report, Solved};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -183,7 +183,16 @@ pub struct Session {
     /// The document as the solver sees it.
     pub parts: Parts,
     pub solver: GpuSolver,
+    /// What the solver has not been given yet, because it is working.
+    pub waiting: Changes,
+    /// Whether the document or its parts are ahead of the solver.
+    pub needs_solve: bool,
+    /// Whether trees were added, removed or put in another order since the last `redraw`.
+    pub needs_redraw: bool,
+    /// Time step and start of the solve the GPU is working on.
+    pub solving: Option<(Option<f64>, Instant)>,
     pub report: Report,
+    /// Until the result was back, which on the GPU takes at least until the next frame.
     pub solve_ms: f64,
     pub conflicts: Vec<Conflict>,
 
@@ -218,6 +227,10 @@ impl Session {
             refusal: None,
             parts: Parts::default(),
             solver,
+            waiting: Changes::default(),
+            needs_solve: true,
+            needs_redraw: true,
+            solving: None,
             report: Report::default(),
             solve_ms: 0.0,
             conflicts: vec![],
@@ -227,21 +240,18 @@ impl Session {
             scene,
         };
         session.compile(&BTreeSet::new());
-        session.redraw(ctx, glyph_scale);
-        session.solve(None);
+        session.send(ctx, None, glyph_scale);
         session
     }
 
     /// Applies commands and advances the layout. `press` identifies the current pointer press.
     pub fn update(&mut self, ctx: &Context, commands: Vec<Command>, press: Option<f64>, glyph_scale: f32) {
         self.shaper.begin_pass();
-        let mut has_changed = false;
-        let mut is_replaced = false;
         // The layout is compiled after every command, because the next one may look at it.
         for command in commands {
             // Dragging sends one of these per frame, so it avoids work on the whole document.
             if let Command::Replace(id, element) = command {
-                is_replaced |= self.replace(id, *element, press);
+                self.needs_solve |= self.replace(id, *element, press);
                 continue;
             }
             let before = self.document.clone();
@@ -263,7 +273,7 @@ impl Session {
                 continue;
             }
             self.refusal = None;
-            has_changed = true;
+            (self.needs_solve, self.needs_redraw) = (true, true);
             if !is_history {
                 if press.is_none() || press != self.last_press {
                     self.undo.push(before);
@@ -275,23 +285,41 @@ impl Session {
                 // Its elements have nothing to do with the old ones that had the same ids.
                 self.parts = Parts::default();
                 self.solver = GpuSolver::new(&self.gpu.device, &self.gpu.solver, Settings::REST);
+                self.solving = None;
+                self.waiting = Changes::default();
                 self.pictures.clear();
             }
             self.selection.retain(|id| self.document.elements.contains_key(id));
             self.compile(&edited);
         }
-        let needs_solve = has_changed || is_replaced || self.is_moving;
-        // Between edits the layout must not depend on how it came about.
-        let is_settling = press.is_none() && !(self.is_animated && needs_solve) && self.parts.is_warm();
-        if is_settling {
-            let changes = self.parts.restart(&self.document);
-            self.upload(&changes);
+        if self.solving.is_none() {
+            self.send(ctx, press, glyph_scale);
         }
+    }
+
+    /// Gives the solver everything that has changed, and lets it start. It must have finished before.
+    pub fn send(&mut self, ctx: &Context, press: Option<f64>, glyph_scale: f32) {
+        // Between edits the layout must not depend on how it came about.
+        let is_settling = press.is_none() && !(self.is_animated && self.needs_solve) && self.parts.is_warm();
+        if is_settling {
+            let restarted = self.parts.restart(&self.document);
+            self.waiting.extend(restarted);
+        }
+        let changes = std::mem::take(&mut self.waiting);
+        self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, &changes);
+        // They may be somewhere else in the solver, or have other words.
+        for key in changes.added.iter().chain(&changes.revalued) {
+            for root in &self.parts.parts[key].lowered.roots {
+                self.pictures.remove(root);
+            }
+        }
+        self.pictures.retain(|root, _| self.parts.keys.contains_key(root));
         let is_missing = self.pictures.len() != self.document.roots.len();
-        if has_changed || is_missing || !self.glyphs.is_sharp(ctx, glyph_scale) {
+        if self.needs_redraw || is_missing || !self.glyphs.is_sharp(ctx, glyph_scale) {
             self.redraw(ctx, glyph_scale);
         }
-        if needs_solve || is_settling {
+        if self.needs_solve || is_settling {
+            self.needs_solve = false;
             self.solve((self.is_animated && !is_settling).then_some(FRAME_TIME));
         }
     }
@@ -326,7 +354,13 @@ impl Session {
         let part = self.parts.parts.get_mut(&key).expect("every key has a part");
         part.is_warm = true;
         match relower(&self.document, &self.shaper, &mut part.lowered, id) {
-            Some(rows) => self.solver.update(&self.gpu.queue, key, &part.lowered.problem, &rows),
+            Some(rows) if self.solving.is_none() && self.waiting == Changes::default() => {
+                self.solver.update(&self.gpu.queue, key, &part.lowered.problem, &rows);
+            }
+            Some(_) => {
+                let revalued = BTreeSet::from([key]);
+                self.waiting.extend(Changes { revalued, ..Changes::default() });
+            }
             None => self.compile(&BTreeSet::from([root])),
         }
         if is_restyled {
@@ -438,7 +472,7 @@ impl Session {
             Command::RemoveVariable(id) => self.document.remove_variable(id),
             Command::SetBackend(backend) => {
                 self.backend = backend;
-                self.is_moving = true;
+                self.needs_solve = true;
             }
             Command::SetAnimated(is_animated) => self.is_animated = is_animated,
             Command::Undo => {
@@ -680,20 +714,8 @@ impl Session {
     /// Compiles the parts that an edit changed. `edited` are the roots of the elements that differ.
     pub fn compile(&mut self, edited: &BTreeSet<NodeId>) {
         let changes = self.parts.update(&self.document, edited, &self.shaper);
-        self.upload(&changes);
-        self.pictures.retain(|root, _| self.parts.keys.contains_key(root));
+        self.waiting.extend(changes);
         self.conflicts.retain(|conflict| self.parts.parts.contains_key(&conflict.part));
-    }
-
-    /// Gives the solver what changed, and drops the pictures of it.
-    pub fn upload(&mut self, changes: &Changes) {
-        self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, changes);
-        // They may be somewhere else in the solver, or have other words.
-        for key in changes.added.iter().chain(&changes.revalued) {
-            for root in &self.parts.parts[key].lowered.roots {
-                self.pictures.remove(root);
-            }
-        }
     }
 
     /// Draws the trees that have no picture, and puts all of them together.
@@ -715,46 +737,66 @@ impl Session {
         let pictures: Vec<&Picture> = order.iter().map(|root| &self.pictures[root]).collect();
         let scene = Scene::new(&self.gpu.device, &self.gpu.render, &self.solver, &pictures, &self.glyphs.atlas);
         self.scene = Arc::new(scene);
+        self.needs_redraw = false;
     }
 
-    /// Advances by a time step, or all the way to rest without one.
+    /// Advances by a time step, or all the way to rest without one. `receive` gets the result of the GPU.
     pub fn solve(&mut self, time_step: Option<f64>) {
         let settings = Settings { time_step, ..Settings::REST };
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let start = Instant::now();
-        let mut movement: f64 = 0.0;
         match self.backend {
             Backend::Cpu => {
-                self.report = Report { converged: true, ..Report::default() };
+                let mut solved = Solved { report: Report { converged: true, ..Report::default() }, geometry: vec![] };
                 for (key, part) in &mut self.parts.parts {
-                    let before = part.state.x.clone();
-                    let solution = solve(&part.lowered.problem, &part.plan, &mut part.state, settings);
+                    let mut state = part.state.clone();
+                    let solution = solve(&part.lowered.problem, &part.plan, &mut state, settings);
                     self.solver.write_geometry(queue, *key, &part.lowered.problem, &solution.x, &solution.flow_positions);
-                    movement = movement.max(largest_movement(&before, &solution.x));
-                    part.forces = solution.forces;
-                    self.report.include(&solution.steps, solution.converged);
-                    self.report.solved.push(*key);
+                    part.state.forces = state.forces;
+                    solved.report.include(&solution.steps, solution.converged);
+                    solved.report.solved.push(*key);
+                    solved.geometry.push((solution.x, solution.forces));
                 }
-                self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
+                self.finish(solved, time_step, start);
             }
             Backend::Gpu => {
-                self.solver.set_time_step(queue, settings.time_step);
-                self.report = self.solver.solve(device, queue, &self.gpu.solver);
-                self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
-                // Only the overlays and the inspector need this copy, drawing does not.
-                let solved = self.solver.read(device, queue, &self.report.solved);
-                for (key, (x, forces)) in self.report.solved.iter().zip(solved) {
-                    let part = self.parts.parts.get_mut(key).expect("the solver has the same parts");
-                    movement = movement.max(largest_movement(&part.state.x, &x));
-                    part.state.previous = std::mem::replace(&mut part.state.x, x);
-                    part.forces = forces;
-                }
+                self.solver.set_time_step(queue, time_step);
+                self.solver.start(device, queue, &self.gpu.solver);
+                self.solving = Some((time_step, start));
+            }
+        }
+    }
+
+    /// Takes the result of the GPU if it is there. Call once per frame, before anything looks at the layout.
+    pub fn receive(&mut self) {
+        let Some((time_step, start)) = self.solving else { return };
+        if let Some(solved) = self.solver.advance(&self.gpu.device, &self.gpu.queue, &self.gpu.solver) {
+            self.solving = None;
+            self.finish(solved, time_step, start);
+        }
+    }
+
+    pub fn finish(&mut self, solved: Solved, time_step: Option<f64>, start: Instant) {
+        self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
+        self.report = solved.report;
+        let mut movement: f64 = 0.0;
+        for (key, (x, forces)) in self.report.solved.iter().zip(solved.geometry) {
+            // Replaced by an edit since the solve started, so this belongs to a part that is gone.
+            if self.waiting.removed.contains(key) {
+                continue;
+            }
+            let part = self.parts.parts.get_mut(key).expect("only removed parts are gone");
+            movement = movement.max(largest_movement(&part.state.x, &x));
+            part.state.previous = std::mem::replace(&mut part.state.x, x.clone());
+            (part.geometry, part.forces) = (x, forces);
+            self.conflicts.retain(|conflict| conflict.part != *key);
+            // With other values than those that were solved for, nothing can be said about conflicts.
+            if !self.waiting.revalued.contains(key) {
+                self.conflicts.extend(find_conflicts(*key, part));
             }
         }
         self.is_moving = time_step.is_some() && movement > 0.02;
-        self.conflicts.retain(|conflict| self.report.solved.binary_search(&conflict.part).is_err());
-        let found = self.report.solved.iter().flat_map(|key| find_conflicts(*key, &self.parts.parts[key]));
-        self.conflicts.extend(found);
+        self.needs_solve |= self.is_moving;
         self.conflicts.sort_by(|a, b| b.error.total_cmp(&a.error));
     }
 
@@ -762,7 +804,7 @@ impl Session {
     pub fn rect(&self, id: NodeId) -> [f64; 4] {
         let part = self.parts.part_of(&self.document, id);
         let base = part.lowered.problem.index[&id] * 4;
-        part.state.x[base..base + 4].try_into().expect("four edges")
+        part.geometry[base..base + 4].try_into().expect("four edges")
     }
 
     pub fn bounds(&self, ids: &[NodeId]) -> [f64; 4] {
@@ -773,17 +815,10 @@ impl Session {
     }
 
     pub fn hit_test(&self, world: [f64; 2]) -> Option<NodeId> {
-        let pointer = world.map(|v| v as f32);
-        let camera = Camera { pan: [0.0; 2], size: [1.0; 2], pointer, zoom: 1.0, instances: 0 };
-        let mut instance = self.scene.hit_test(&self.gpu.device, &self.gpu.queue, &self.gpu.render, camera)?;
-        for root in paint_order(&self.document, &self.document.roots) {
-            let owners = &self.pictures[&root].owners;
-            match owners.get(instance) {
-                Some(owner) => return Some(*owner),
-                None => instance -= owners.len(),
-            }
-        }
-        unreachable!("the scene has only instances of its pictures")
+        paint_order(&self.document, &self.document.roots).iter().rev().find_map(|root| {
+            let part = &self.parts.parts[&self.parts.keys[root]];
+            hit_test(&render_graph(&self.document, &part.lowered, *root), &part.geometry, world)
+        })
     }
 
     /// The only selected element.
@@ -1239,7 +1274,7 @@ pub fn find_conflicts(key: NodeId, part: &Part) -> Vec<Conflict> {
         if constraint.strength != Strength::Required || part.forces[i] == 0.0 || flow_rows.contains(&(i as u32)) {
             continue;
         }
-        let error = (row.measure(&part.state.x) - row.target).abs();
+        let error = (row.measure(&part.geometry) - row.target).abs();
         if error > VISIBLE {
             conflicts.push(Conflict { part: key, constraint, error });
         }

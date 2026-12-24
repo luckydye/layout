@@ -10,6 +10,7 @@ use layout_engine::plan::Plan;
 use layout_engine::problem::{NONE, Problem, Row};
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use wgpu::util::DeviceExt;
 
 /// Pixels. Row targets are single precision, so settling further has no meaning.
@@ -379,10 +380,10 @@ pub struct GpuSolver {
     pub arenas: [Arena; KINDS],
     pub table_starts: [usize; TABLES],
     pub buffers: Vec<wgpu::Buffer>,
-    pub staging: wgpu::Buffer,
     pub config: Config,
     pub config_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    pub flight: Option<Flight>,
 }
 
 pub fn gpu_rows(rows: &[Row], softening: f32, first_variable: u32, first_row: u32) -> Vec<GpuRow> {
@@ -611,15 +612,9 @@ impl GpuSolver {
             contents: bytes_of(&config),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("progress"),
-            size: size_of::<Control>() as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let buffers = create_buffers(device, sizes);
         let bind_group = bind(device, pipelines, &create_ranges(device, &[0; 16]), &config_buffer, &buffers);
-        GpuSolver { slots: BTreeMap::new(), arenas, table_starts, buffers, staging, config, config_buffer, bind_group }
+        GpuSolver { slots: BTreeMap::new(), arenas, table_starts, buffers, config, config_buffer, bind_group, flight: None }
     }
 
     /// Uploads what an edit changed.
@@ -641,7 +636,8 @@ impl GpuSolver {
         };
         let added: Vec<Upload> = changes.added.iter().map(upload).collect();
         if !(changes.removed.is_empty() && added.is_empty()) {
-            self.edit(device, queue, pipelines, &changes.removed, &added);
+            let removed: Vec<NodeId> = changes.removed.iter().copied().collect();
+            self.edit(device, queue, pipelines, &removed, &added);
         }
     }
 
@@ -654,6 +650,7 @@ impl GpuSolver {
         removed: &[NodeId],
         added: &[Upload],
     ) {
+        self.assert_idle();
         for key in removed {
             let slot = self.slots.remove(key).expect("only uploaded parts can be removed");
             for (arena, range) in self.arenas.iter_mut().zip(slot.ranges) {
@@ -785,6 +782,7 @@ impl GpuSolver {
     }
 
     pub fn set_time_step(&mut self, queue: &wgpu::Queue, time_step: Option<f64>) {
+        self.assert_idle();
         self.config.time_step = time_step.map_or(0.0, |dt| dt as f32);
         queue.write_buffer(&self.config_buffer, 0, bytes_of(&self.config));
     }
@@ -792,6 +790,7 @@ impl GpuSolver {
     /// Uploads the given rows of a part that has the same structure, and all its line breaking input.
     /// Wakes the islands whose values differ from the last upload.
     pub fn update(&mut self, queue: &wgpu::Queue, key: NodeId, problem: &Problem, rows: &[Range<usize>]) {
+        self.assert_idle();
         let mut slot = self.slots.remove(&key).expect("the part has been uploaded");
         assert_eq!(problem.rows.len(), slot.rows.len(), "the structure changed, replace the part");
         let [first_variable, first_row] = [Kind::Variables, Kind::Rows].map(|kind| slot.base(kind));
@@ -846,8 +845,10 @@ impl GpuSolver {
         list.len()
     }
 
-    /// Solves all awake islands. Remembered forces and velocity carry over from the last solve.
-    pub fn solve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) -> Report {
+    /// Starts to solve all awake islands. Remembered forces and velocity carry over from the last solve.
+    /// Nothing can be changed until `advance` returned the result, so it always belongs to the last upload.
+    pub fn start(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) {
+        self.assert_idle();
         let compact = self.wake_islands(queue);
         let mut ranges: Vec<u8> = vec![];
         let mut place = |phase: Phase, range: Range<usize>| {
@@ -863,46 +864,98 @@ impl GpuSolver {
             step.extend(phases);
         }
         step.push(place(Phase::Advance, 0..1));
-        let has_others = !starts.is_empty();
 
-        let max_steps = self.config.max_steps as usize;
         let mut encoder = device.create_command_encoder(&Default::default());
         let begin = [(Phase::Begin, TRACE_STEPS, 0), (Phase::Settle, compact, 0)];
         self.encode(&mut encoder, pipelines, &self.bind_group, &begin, 1);
-        let wide = has_others
-            .then(|| bind(device, pipelines, &create_ranges(device, &ranges), &self.config_buffer, &self.buffers));
-        if let Some(bind_group) = &wide {
-            self.encode(&mut encoder, pipelines, bind_group, &starts, 1);
-        }
-        let solved: Vec<NodeId> =
-            self.slots.iter().filter(|(_, slot)| slot.is_awake.contains(&true)).map(|(key, _)| *key).collect();
+        let wide = (!starts.is_empty()).then(|| {
+            let bind_group = bind(device, pipelines, &create_ranges(device, &ranges), &self.config_buffer, &self.buffers);
+            self.encode(&mut encoder, pipelines, &bind_group, &starts, 1);
+            WideSteps { bind_group, step, encoded: 0 }
+        });
+        let solved = self.slots.iter().filter(|(_, slot)| slot.is_awake.contains(&true)).map(|(key, _)| *key).collect();
         self.slots.values_mut().for_each(|slot| slot.is_awake.fill(false));
-        let mut encoded = 0;
-        // Small edits settle in the first batch. Long solves should not wait for the CPU often.
-        let mut batch = 4;
-        loop {
-            if let Some(bind_group) = &wide {
-                let steps = batch.min(max_steps - encoded);
-                batch *= 2;
-                self.encode(&mut encoder, pipelines, bind_group, &step, steps);
-                encoded += steps;
-            }
-            let size = size_of::<Control>() as u64;
-            encoder.copy_buffer_to_buffer(self.buffer(Buffer::Control), 0, &self.staging, 0, size);
-            queue.submit([encoder.finish()]);
-            let control: Control = map(device, &self.staging)[0];
-            if !has_others || control.done == 1 || encoded == max_steps {
-                // Every solve takes at least one step, and steps after the last one stay zero.
-                let is_used = |[movement, violation]: &[f32; 2]| *movement > 0.0 || *violation > 0.0;
-                let count = control.trace.iter().rposition(is_used).map_or(1, |last| last + 1);
-                let steps = control.trace[..count]
-                    .iter()
-                    .map(|[movement, violation]| Step { movement: *movement as f64, violation: *violation as f64 })
-                    .collect();
-                return Report { steps, converged: control.failed == 0 && (!has_others || control.done == 1), solved };
-            }
-            encoder = device.create_command_encoder(&Default::default());
+        self.submit(device, queue, pipelines, encoder, wide, solved);
+    }
+
+    /// Adds steps for the wide islands, and asks for the state after them.
+    pub fn submit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Pipelines,
+        mut encoder: wgpu::CommandEncoder,
+        mut wide: Option<WideSteps>,
+        solved: Vec<NodeId>,
+    ) {
+        if let Some(wide) = &mut wide {
+            // Every batch doubles the steps so far, because each one costs the host a round trip.
+            let steps = wide.encoded.max(FIRST_STEPS).min(self.config.max_steps as usize - wide.encoded);
+            self.encode(&mut encoder, pipelines, &wide.bind_group, &wide.step, steps);
+            wide.encoded += steps;
         }
+        let control = Readback::new(device, &mut encoder, self.buffer(Buffer::Control), size_of::<Control>(), &[0..1]);
+        let geometry = self.copy_geometry(device, &mut encoder, &solved);
+        queue.submit([encoder.finish()]);
+        control.request();
+        geometry.iter().flatten().for_each(Readback::request);
+        self.flight = Some(Flight { wide, solved, control, geometry });
+    }
+
+    /// Continues what `start` began, without waiting for the GPU. Returns the result once it is there.
+    pub fn advance(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) -> Option<Solved> {
+        device.poll(wgpu::PollType::Poll).expect("the device works");
+        let flight = self.flight.take().expect("a solve was started");
+        if !(flight.control.is_ready() && flight.geometry.iter().flatten().all(Readback::is_ready)) {
+            self.flight = Some(flight);
+            return None;
+        }
+        let control: Control = flight.control.values()[0];
+        let max_steps = self.config.max_steps as usize;
+        let is_over = |wide: &WideSteps| control.done == 1 || wide.encoded == max_steps;
+        if !flight.wide.as_ref().is_none_or(is_over) {
+            let encoder = device.create_command_encoder(&Default::default());
+            self.submit(device, queue, pipelines, encoder, flight.wide, flight.solved);
+            return None;
+        }
+        // Every solve takes at least one step, and steps after the last one stay zero.
+        let is_used = |[movement, violation]: &[f32; 2]| *movement > 0.0 || *violation > 0.0;
+        let count = control.trace.iter().rposition(is_used).map_or(1, |last| last + 1);
+        let steps = control.trace[..count]
+            .iter()
+            .map(|[movement, violation]| Step { movement: *movement as f64, violation: *violation as f64 })
+            .collect();
+        let converged = control.failed == 0 && (flight.wide.is_none() || control.done == 1);
+        let geometry = self.split_geometry(&flight.geometry, &flight.solved);
+        Some(Solved { report: Report { steps, converged, solved: flight.solved }, geometry })
+    }
+
+    pub fn is_solving(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    pub fn assert_idle(&self) {
+        assert!(!self.is_solving(), "the GPU still works with what this would change");
+    }
+
+    /// Solves and waits for the result, which browsers do not allow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn solve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) -> Solved {
+        self.start(device, queue, pipelines);
+        self.finish(device, queue, pipelines)
+    }
+
+    /// Waits for the result of `start`, which browsers do not allow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) -> Solved {
+        // Every round either ends the solve or adds steps, up to their maximum.
+        for _ in 0..=self.config.max_steps {
+            device.poll(wgpu::PollType::wait_indefinitely()).expect("the device works");
+            if let Some(solved) = self.advance(device, queue, pipelines) {
+                return solved;
+            }
+        }
+        panic!("the solve did not end");
     }
 
     /// Replaces the geometry of a part, for example with the result of the reference solver.
@@ -914,6 +967,7 @@ impl GpuSolver {
         x: &[f64],
         flow_positions: &[[f64; 2]],
     ) {
+        self.assert_idle();
         let slot = self.slots.get_mut(&key).expect("the part has been uploaded");
         slot.is_awake.fill(true);
         let [variables, items] = [Kind::Variables, Kind::FlowItems].map(|kind| slot.ranges[kind as usize].clone());
@@ -923,19 +977,74 @@ impl GpuSolver {
         self.write(queue, Table::FlowPositions, items.start, cast_slice(&positions));
     }
 
-    /// Geometry and row forces of the given parts.
-    pub fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, keys: &[NodeId]) -> Vec<(Vec<f64>, Vec<f64>)> {
-        let ranges = |kind: Kind| keys.iter().map(|key| self.slots[key].ranges[kind as usize].clone()).collect::<Vec<_>>();
-        let (variables, rows) = (ranges(Kind::Variables), ranges(Kind::Rows));
-        let bodies = read_ranges::<Body>(device, queue, self.buffer(Buffer::Bodies), &variables);
-        let states = read_ranges::<RowState>(device, queue, self.buffer(Buffer::RowStates), &rows);
+    /// Copies the bodies and row states of the given parts, if there are any.
+    pub fn copy_geometry(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        keys: &[NodeId],
+    ) -> Option<[Readback; 2]> {
+        let mut copy = |buffer: Buffer, kind: Kind, size: usize| {
+            let ranges: Vec<_> = keys.iter().map(|key| self.slots[key].ranges[kind as usize].clone()).collect();
+            Readback::new(device, encoder, self.buffer(buffer), size, &ranges)
+        };
+        (!keys.is_empty()).then(|| {
+            [
+                copy(Buffer::Bodies, Kind::Variables, size_of::<Body>()),
+                copy(Buffer::RowStates, Kind::Rows, size_of::<RowState>()),
+            ]
+        })
+    }
+
+    /// Geometry and row forces of each part.
+    pub fn split_geometry(&self, copies: &Option<[Readback; 2]>, keys: &[NodeId]) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let Some([bodies, states]) = copies else { return vec![] };
+        let (bodies, states) = (bodies.values::<Body>(), states.values::<RowState>());
         let mut x = bodies.iter().map(|body| narrow(body.x));
         let mut forces = states.iter().map(|row| narrow(row.force));
-        let part = |(variables, rows): (Range<usize>, Range<usize>)| {
-            (x.by_ref().take(variables.len()).collect(), forces.by_ref().take(rows.len()).collect())
+        let part = |key: &NodeId| {
+            let count = |kind: Kind| self.slots[key].ranges[kind as usize].len();
+            (x.by_ref().take(count(Kind::Variables)).collect(), forces.by_ref().take(count(Kind::Rows)).collect())
         };
-        variables.into_iter().zip(rows).map(part).collect()
+        keys.iter().map(part).collect()
     }
+
+    /// Geometry and row forces of the given parts. Waits for them, which browsers do not allow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, keys: &[NodeId]) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let copies = self.copy_geometry(device, &mut encoder, keys);
+        queue.submit([encoder.finish()]);
+        copies.iter().flatten().for_each(Readback::request);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("the device works");
+        self.split_geometry(&copies, keys)
+    }
+}
+
+/// Steps of the first batch. Small edits settle in them, and the ones left over do nothing.
+pub const FIRST_STEPS: usize = 16;
+
+/// What the islands that are too large for one workgroup need to continue.
+pub struct WideSteps {
+    pub bind_group: wgpu::BindGroup,
+    pub step: Vec<(Phase, usize, u32)>,
+    pub encoded: usize,
+}
+
+/// A solve that the GPU is working on.
+pub struct Flight {
+    pub wide: Option<WideSteps>,
+    pub solved: Vec<NodeId>,
+    pub control: Readback,
+    pub geometry: Option<[Readback; 2]>,
+}
+
+/// The result of a solve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Solved {
+    pub report: Report,
+    /// Geometry and row forces of every part in `report.solved`.
+    pub geometry: Vec<(Vec<f64>, Vec<f64>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -958,42 +1067,53 @@ impl Report {
     }
 }
 
-/// Copies records of a buffer to the CPU, one range after the other, and waits for them.
-pub fn read_ranges<T: Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    ranges: &[Range<usize>],
-) -> Vec<T> {
-    let bytes = |count: usize| (count * size_of::<T>()) as u64;
-    let count: usize = ranges.iter().map(|range| range.len()).sum();
-    if count == 0 {
-        return vec![];
-    }
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: bytes(count),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let mut at = 0;
-    for run in ranges.chunk_by(|a, b| a.end == b.start) {
-        let (start, end) = (run[0].start, run[run.len() - 1].end);
-        encoder.copy_buffer_to_buffer(source, bytes(start), &staging, bytes(at), bytes(end - start));
-        at += end - start;
-    }
-    queue.submit([encoder.finish()]);
-    map(device, &staging)
+/// Records on their way from the GPU.
+pub struct Readback {
+    pub staging: wgpu::Buffer,
+    pub arrival: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
 }
 
-/// Waits for the GPU and copies a mappable buffer.
-pub fn map<T: Pod>(device: &wgpu::Device, staging: &wgpu::Buffer) -> Vec<T> {
-    staging.slice(..).map_async(wgpu::MapMode::Read, |result| result.expect("readback failed"));
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost during readback");
-    let view = staging.slice(..).get_mapped_range().expect("buffer is mapped");
-    let values = view.chunks_exact(size_of::<T>()).map(bytemuck::pod_read_unaligned).collect();
-    drop(view);
-    staging.unmap();
-    values
+impl Readback {
+    /// Copies records of `size` bytes, one range after the other. There must be at least one.
+    pub fn new(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        size: usize,
+        ranges: &[Range<usize>],
+    ) -> Readback {
+        let bytes = |count: usize| (count * size) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: bytes(ranges.iter().map(|range| range.len()).sum()),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut at = 0;
+        for run in ranges.chunk_by(|a, b| a.end == b.start) {
+            let (start, end) = (run[0].start, run[run.len() - 1].end);
+            encoder.copy_buffer_to_buffer(source, bytes(start), &staging, bytes(at), bytes(end - start));
+            at += end - start;
+        }
+        Readback { staging, arrival: Arc::default() }
+    }
+
+    /// Call after the copy was submitted.
+    pub fn request(&self) {
+        let arrival = self.arrival.clone();
+        self.staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            arrival.set(result).expect("a buffer is mapped once");
+        });
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.arrival.get().is_some()
+    }
+
+    /// Panics if the records have not arrived.
+    pub fn values<T: Pod>(&self) -> Vec<T> {
+        self.arrival.get().expect("the records are there").as_ref().expect("the GPU could read them back");
+        let view = self.staging.slice(..).get_mapped_range().expect("buffer is mapped");
+        view.chunks_exact(size_of::<T>()).map(bytemuck::pod_read_unaligned).collect()
+    }
 }

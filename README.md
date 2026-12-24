@@ -64,7 +64,10 @@ text and wrapping containers are broken again at the start of a round.
 - Parts of the document that share no constraint are *islands*. Each converges on its own and sleeps
   until an edit touches it. Small ones are solved from start to finish in a single workgroup.
 - WGSL has no f64, so sensitive values are pairs of f32.
-- The renderer and hit testing read the solver's geometry directly.
+- The renderer reads the solver's geometry directly.
+- Nothing waits for the GPU, so that it can run in a browser. While a solve is running, edits are collected
+  and uploaded once it is done. Results for parts that were replaced in the meantime are dropped. What the
+  GPU has solved comes back for hit testing and overlays.
 
 **Made for editing**
 
@@ -80,7 +83,8 @@ text and wrapping containers are broken again at the start of a round.
 
 ## Results
 
-Apple M5, macOS 27, single runs of the two example programs below. Expect some variation between runs.
+Apple M5, macOS 27, single runs of the two example programs below, from before the solver stopped waiting for
+the GPU. Expect some variation between runs.
 
 **Editing.** A board of cards, each a small nested layout. "Compile" is CPU work, "solve" includes
 submitting to and waiting for the GPU.
@@ -169,7 +173,7 @@ The playground does not connect to others yet.
 | | |
 |---|---|
 | [`crates/engine`](crates/engine) | Document model, constraints, planning and the reference solver. No GPU or window needed |
-| [`crates/gpu`](crates/gpu) | WebGPU solver, renderer and hit testing |
+| [`crates/gpu`](crates/gpu) | WebGPU solver and renderer |
 | [`crates/playground`](crates/playground) | The editor |
 | [`docs/vision.md`](docs/vision.md) | What the project set out to do |
 | [`docs/history`](docs/history) | The first experiment, a single row solved in the browser |

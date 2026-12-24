@@ -5,7 +5,7 @@ use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::scenes;
-use layout_gpu::solver::{GpuSolver, Pipelines, Upload};
+use layout_gpu::solver::{GpuSolver, Pipelines, Solved, Upload};
 use std::time::Instant;
 
 fn main() {
@@ -43,9 +43,9 @@ fn main() {
         let upload = Upload { key: 0, problem: &problem, plan: &plan, x: &start_at };
         solver.edit(&device, &queue, &pipelines, &[], &[upload]);
         let start = Instant::now();
-        let report = solver.solve(&device, &queue, &pipelines);
+        let Solved { report, geometry } = solver.solve(&device, &queue, &pipelines);
         let gpu_time = start.elapsed();
-        let (geometry, _) = &solver.read(&device, &queue, &[0])[0];
+        let (geometry, _) = &geometry[0];
 
         let elements = document.elements.len() * 4;
         let difference =

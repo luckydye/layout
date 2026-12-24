@@ -14,7 +14,10 @@ use std::sync::Arc;
 pub struct Part {
     pub lowered: Lowered,
     pub plan: Arc<Plan>,
+    /// Where the next solve starts.
     pub state: State,
+    /// Where the last solve ended, or the start if there was none. This is what is on the screen.
+    pub geometry: Vec<f64>,
     pub forces: Vec<f64>,
     /// Whether the state goes back to an earlier layout, and with it to the edits that led there.
     pub is_warm: bool,
@@ -43,10 +46,26 @@ impl Structure {
 /// What an edit did to the parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Changes {
-    pub removed: Vec<NodeId>,
-    pub added: Vec<NodeId>,
+    pub removed: BTreeSet<NodeId>,
+    /// Those that are also removed replace the old part.
+    pub added: BTreeSet<NodeId>,
     /// Same structure as before, so plan and state still fit.
-    pub revalued: Vec<NodeId>,
+    pub revalued: BTreeSet<NodeId>,
+}
+
+impl Changes {
+    /// Adds changes that were made after these.
+    pub fn extend(&mut self, later: Changes) {
+        for key in later.removed {
+            self.revalued.remove(&key);
+            // What was added in between never existed for whoever sees only the sum.
+            if !self.added.remove(&key) {
+                self.removed.insert(key);
+            }
+        }
+        self.added.extend(later.added);
+        self.revalued.extend(later.revalued.into_iter().filter(|key| !self.added.contains(key)));
+    }
 }
 
 #[derive(Default)]
@@ -93,7 +112,7 @@ impl Parts {
         let mut places: HashMap<NodeId, [f64; 4]> = HashMap::new();
         for part in old.values() {
             for (node, id) in part.lowered.problem.nodes.iter().enumerate().filter(|(_, id)| **id < FIRST_GUIDE) {
-                places.insert(*id, std::array::from_fn(|edge| part.state.x[node * 4 + edge]));
+                places.insert(*id, std::array::from_fn(|edge| part.geometry[node * 4 + edge]));
             }
         }
 
@@ -107,7 +126,7 @@ impl Parts {
             if old.get(&key).is_some_and(structure_fits) {
                 let part = old.remove(&key).expect("just looked at");
                 self.parts.insert(key, Part { lowered, is_warm: true, ..part });
-                changes.revalued.push(key);
+                changes.revalued.insert(key);
                 continue;
             }
             let plan = self.plans.entry(Structure::of(&lowered.problem)).or_insert_with(|| Arc::new(Plan::new(&lowered.problem)));
@@ -119,10 +138,11 @@ impl Parts {
                     is_warm = true;
                 }
             }
+            let geometry = x.clone();
             let state = State::at(&lowered.problem, x);
-            let part = Part { forces: vec![0.0; lowered.problem.rows.len()], plan: plan.clone(), state, lowered, is_warm };
+            let part = Part { geometry, forces: vec![0.0; lowered.problem.rows.len()], plan: plan.clone(), state, lowered, is_warm };
             self.parts.insert(key, part);
-            changes.added.push(key);
+            changes.added.insert(key);
         }
         changes.removed = old.into_keys().collect();
         self.plans.retain(|_, plan| Arc::strong_count(plan) > 1);
@@ -136,13 +156,13 @@ impl Parts {
     /// Puts warm parts back to where they would start in a document that was just opened. Some layouts can
     /// rest in more than one place, and this way equal documents always come to rest in the same one.
     pub fn restart(&mut self, document: &Document) -> Changes {
-        let mut restarted = vec![];
+        let mut restarted = BTreeSet::new();
         for (key, part) in self.parts.iter_mut().filter(|(_, part)| part.is_warm) {
             part.state = State::at(&part.lowered.problem, estimate(document, &part.lowered));
             part.is_warm = false;
-            restarted.push(*key);
+            restarted.insert(*key);
         }
-        Changes { removed: restarted.clone(), added: restarted, revalued: vec![] }
+        Changes { removed: restarted.clone(), added: restarted, revalued: BTreeSet::new() }
     }
 }
 

@@ -1,4 +1,4 @@
-//! Paint order and clipping. Refers to geometry by node, never by value.
+//! Paint order, clipping and hit testing. Items refer to geometry by node, never by value.
 
 use crate::constraint::NodeId;
 use crate::document::{Document, Style};
@@ -58,4 +58,28 @@ pub fn paint_siblings(
         }
         paint_siblings(document, lowered, &element.children, inner, items);
     }
+}
+
+/// The topmost box at `point`. `x` is the geometry of the nodes that the items refer to.
+pub fn hit_test(items: &[DrawItem], x: &[f64], point: [f64; 2]) -> Option<NodeId> {
+    let mut is_hit: Vec<bool> = Vec::with_capacity(items.len());
+    for item in items {
+        // Clipping boxes come before what they clip.
+        let is_visible = item.clip.is_none_or(|clip| is_hit[clip]);
+        let is_inside = match &item.paint {
+            Paint::Box(style) => is_in_box(&x[item.node * 4..][..4], style.radius as f64, point),
+            Paint::Word { .. } => false,
+        };
+        is_hit.push(is_visible && is_inside);
+    }
+    is_hit.iter().rposition(|is_hit| *is_hit).map(|topmost| items[topmost].id)
+}
+
+/// Whether a box with round corners contains a point.
+pub fn is_in_box(rect: &[f64], radius: f64, point: [f64; 2]) -> bool {
+    let half = [0, 1].map(|axis| ((rect[axis + 2] - rect[axis]) / 2.0).max(0.0));
+    let corner = radius.min(half[0]).min(half[1]);
+    // How far the point is beyond the centres of the corners.
+    let [x, y] = [0, 1].map(|axis| (point[axis] - (rect[axis] + rect[axis + 2]) / 2.0).abs() - half[axis] + corner);
+    x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) <= corner
 }

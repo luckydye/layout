@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "WebGPU layout solver, renderer and hit testing"
+description = "WebGPU layout solver and renderer"
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }

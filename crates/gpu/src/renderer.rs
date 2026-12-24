@@ -1,8 +1,7 @@
 //! Draws a render graph from the solver's buffers. No geometry passes through the CPU.
 
-use crate::solver::{Buffer, GpuSolver, Kind, Slot, read_ranges};
+use crate::solver::{Buffer, GpuSolver, Kind, Slot};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use layout_engine::constraint::NodeId;
 use layout_engine::lower::Lowered;
 use layout_engine::problem::NONE;
 use layout_engine::render_graph::{DrawItem, Paint};
@@ -32,9 +31,8 @@ pub struct Camera {
     /// Physical pixel = world * zoom + pan.
     pub pan: [f32; 2],
     pub size: [f32; 2],
-    pub pointer: [f32; 2],
     pub zoom: f32,
-    pub instances: u32,
+    pub pad: f32,
 }
 
 /// A glyph relative to the top left of its word, in world units.
@@ -57,8 +55,6 @@ pub struct Atlas {
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
     pub instances: Vec<Instance>,
-    /// The element each instance belongs to.
-    pub owners: Vec<NodeId>,
 }
 
 impl Picture {
@@ -99,7 +95,6 @@ impl Picture {
                     instance.clip = (i - first_instance[clip]) as u32;
                 }
             }
-            picture.owners.resize(picture.instances.len(), item.id);
         }
         picture
     }
@@ -126,7 +121,6 @@ pub fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas) -
 
 pub struct RenderPipelines {
     pub draw_layout: wgpu::BindGroupLayout,
-    pub hit_layout: wgpu::BindGroupLayout,
     /// The texture that a render pipeline reads.
     pub source_layout: wgpu::BindGroupLayout,
     pub draw: wgpu::RenderPipeline,
@@ -134,7 +128,6 @@ pub struct RenderPipelines {
     pub backdrop: wgpu::RenderPipeline,
     pub show: wgpu::RenderPipeline,
     pub format: wgpu::TextureFormat,
-    pub hit: wgpu::ComputePipeline,
     pub sampler: wgpu::Sampler,
 }
 
@@ -149,16 +142,12 @@ impl RenderPipelines {
             count: None,
         };
         let read_only = wgpu::BufferBindingType::Storage { read_only: true };
-        let shared = |visibility| {
-            vec![
-                buffer(0, visibility, wgpu::BufferBindingType::Uniform),
-                buffer(1, visibility, read_only),
-                buffer(3, visibility, read_only),
-            ]
-        };
-
-        let mut draw_entries = shared(wgpu::ShaderStages::VERTEX_FRAGMENT);
-        draw_entries.push(buffer(2, wgpu::ShaderStages::VERTEX, read_only));
+        let mut draw_entries = vec![
+            buffer(0, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BufferBindingType::Uniform),
+            buffer(1, wgpu::ShaderStages::VERTEX_FRAGMENT, read_only),
+            buffer(2, wgpu::ShaderStages::VERTEX, read_only),
+            buffer(3, wgpu::ShaderStages::VERTEX_FRAGMENT, read_only),
+        ];
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -176,8 +165,6 @@ impl RenderPipelines {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         });
-        let mut hit_entries = shared(wgpu::ShaderStages::COMPUTE);
-        hit_entries.push(buffer(6, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }));
 
         let group_layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
@@ -191,9 +178,7 @@ impl RenderPipelines {
         };
         let draw_layout = group_layout("draw", &draw_entries);
         let source_layout = group_layout("source", &[texture(0)]);
-        let hit_layout = group_layout("hit test", &hit_entries);
         let draw_pipeline_layout = pipeline_layout("draw", &[Some(&draw_layout), Some(&source_layout)]);
-        let hit_pipeline_layout = pipeline_layout("hit test", &[Some(&hit_layout)]);
 
         let blended = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         let erased = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, ..wgpu::BlendComponent::OVER };
@@ -225,20 +210,12 @@ impl RenderPipelines {
         let erase = render("vertex", "erase", quad, Some(wgpu::BlendState { color: erased, alpha: erased }));
         let backdrop = render("backdrop_vertex", "backdrop", quad, None);
         let show = render("show_vertex", "show", wgpu::PrimitiveTopology::TriangleList, Some(blended));
-        let hit = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("hit test"),
-            layout: Some(&hit_pipeline_layout),
-            module: &module,
-            entry_point: Some("hit"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        RenderPipelines { draw_layout, hit_layout, source_layout, draw, erase, backdrop, show, format, hit, sampler }
+        RenderPipelines { draw_layout, source_layout, draw, erase, backdrop, show, format, sampler }
     }
 }
 
@@ -301,9 +278,7 @@ impl Canvas {
 /// Everything needed to draw a document.
 pub struct Scene {
     pub draw_group: wgpu::BindGroup,
-    pub hit_group: wgpu::BindGroup,
     pub camera: wgpu::Buffer,
-    pub topmost: wgpu::Buffer,
     pub instance_count: u32,
     /// Instances that blur what is behind them, back to front.
     pub blurring: Vec<u32>,
@@ -340,45 +315,31 @@ impl Scene {
             }
         }
         instance_buffer.unmap();
-        let make_buffer = |label, size: usize, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size as u64,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let camera = make_buffer("camera", size_of::<Camera>(), wgpu::BufferUsages::UNIFORM);
-        let topmost = make_buffer("topmost", 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera"),
+            size: size_of::<Camera>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        let shared = [
+        let entries = [
             entry(0, camera.as_entire_binding()),
             entry(1, solver.buffer(Buffer::Bodies).as_entire_binding()),
-            entry(3, instance_buffer.as_entire_binding()),
-        ];
-        let mut draw_entries = shared.to_vec();
-        draw_entries.extend([
             entry(2, solver.buffer(Buffer::FlowPositions).as_entire_binding()),
+            entry(3, instance_buffer.as_entire_binding()),
             entry(4, wgpu::BindingResource::TextureView(atlas)),
             entry(5, wgpu::BindingResource::Sampler(&pipelines.sampler)),
-        ]);
-        let mut hit_entries = shared.to_vec();
-        hit_entries.push(entry(6, topmost.as_entire_binding()));
-        let group = |layout, entries: &[wgpu::BindGroupEntry]| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene"), layout, entries })
-        };
+        ];
+        let layout = &pipelines.draw_layout;
         Scene {
-            draw_group: group(&pipelines.draw_layout, &draw_entries),
-            hit_group: group(&pipelines.hit_layout, &hit_entries),
+            draw_group: device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene"), layout, entries: &entries }),
             camera,
-            topmost,
             instance_count: count as u32,
             blurring,
         }
     }
 
     pub fn set_camera(&self, queue: &wgpu::Queue, camera: Camera) {
-        let camera = Camera { instances: self.instance_count, ..camera };
         queue.write_buffer(&self.camera, 0, bytes_of(&camera));
     }
 
@@ -418,27 +379,5 @@ impl Scene {
         pass.set_bind_group(0, &self.draw_group, &[]);
         pass.set_bind_group(1, &canvas.picture.group, &[]);
         pass.draw(0..3, 0..1);
-    }
-
-    /// Index of the topmost instance under `camera.pointer`, which is in world units.
-    pub fn hit_test(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pipelines: &RenderPipelines,
-        camera: Camera,
-    ) -> Option<usize> {
-        self.set_camera(queue, camera);
-        queue.write_buffer(&self.topmost, 0, bytes_of(&0u32));
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipelines.hit);
-            pass.set_bind_group(0, &self.hit_group, &[]);
-            pass.dispatch_workgroups(self.instance_count.div_ceil(64), 1, 1);
-        }
-        queue.submit([encoder.finish()]);
-        let topmost: u32 = read_ranges(device, queue, &self.topmost, &[0..1])[0];
-        topmost.checked_sub(1).map(|index| index as usize)
     }
 }

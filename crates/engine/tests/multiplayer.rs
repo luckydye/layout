@@ -41,6 +41,7 @@ impl Editor {
             let part = self.parts.parts.get_mut(key).expect("changed parts exist");
             let solution = solve(&part.lowered.problem, &part.plan, &mut part.state, Settings::REST);
             assert!(solution.converged, "part {key} did not converge");
+            part.geometry = solution.x;
         }
     }
 
@@ -48,7 +49,7 @@ impl Editor {
         let rect = |id: &NodeId| {
             let part = self.parts.part_of(&self.document, *id);
             let base = part.lowered.problem.index[id] * 4;
-            (*id, std::array::from_fn(|edge| part.state.x[base + edge]))
+            (*id, std::array::from_fn(|edge| part.geometry[base + edge]))
         };
         self.document.elements.keys().map(rect).collect()
     }

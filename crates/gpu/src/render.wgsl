@@ -1,4 +1,4 @@
-// Draws boxes and glyphs, and finds the box under a point, from the solver's own geometry buffer.
+// Draws boxes and glyphs from the solver's own geometry buffer.
 
 struct Body {
     x: vec2<f32>,
@@ -34,9 +34,8 @@ struct Camera {
     // Screen pixel = world * zoom + pan.
     pan: vec2<f32>,
     size: vec2<f32>,
-    pointer: vec2<f32>,
     zoom: f32,
-    instances: u32,
+    pad: f32,
 }
 
 const NONE = 0xffffffffu;
@@ -47,7 +46,6 @@ const NONE = 0xffffffffu;
 @group(0) @binding(3) var<storage, read> instances: array<Instance>;
 @group(0) @binding(4) var atlas: texture_2d<f32>;
 @group(0) @binding(5) var atlas_sampler: sampler;
-@group(0) @binding(6) var<storage, read_write> topmost: atomic<u32>;
 // The canvas while it is blurred or shown, and the half blurred backdrop while boxes are drawn.
 @group(1) @binding(0) var source: texture_2d<f32>;
 
@@ -197,23 +195,4 @@ fn show_vertex(@builtin(vertex_index) index: u32) -> Shown {
 @fragment
 fn show(in: Shown) -> @location(0) vec4<f32> {
     return textureSampleLevel(source, atlas_sampler, in.uv, 0.0);
-}
-
-// Paint order is front to back by index, so the highest index under the pointer wins.
-@compute @workgroup_size(64)
-fn hit(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= camera.instances || instances[id.x].flow_item != NONE {
-        return;
-    }
-    var i = id.x;
-    loop {
-        if distance_to_box(camera.pointer, rect_of(instances[i].node), instances[i].radius) > 0.0 {
-            return;
-        }
-        if instances[i].clip == 0u {
-            break;
-        }
-        i -= instances[i].clip;
-    }
-    atomicMax(&topmost, id.x + 1u);
 }
