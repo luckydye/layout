@@ -3,9 +3,9 @@
 use crate::session::Sizing;
 use crate::theme;
 use eframe::egui::text::{LayoutJob, TextWrapping};
-use eframe::egui::color_picker::{Alpha, color_picker_color32};
+use eframe::egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Painter, Popup, PopupCloseBehavior, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke,
+    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Mesh, Painter, Popup, PopupCloseBehavior, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke,
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use layout_engine::constraint::Axis;
@@ -23,6 +23,10 @@ pub const SIDES: f32 = 22.0;
 pub const LABEL: f32 = 64.0;
 pub const VALUE: f32 = 54.0;
 pub const HEIGHT: f32 = 24.0;
+/// The field of the colour picker.
+pub const PICKER: Vec2 = vec2(216.0, 150.0);
+/// Height of the sliders of the colour picker.
+pub const SLIDER: f32 = 14.0;
 
 pub fn title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(13.0).color(theme::INK));
@@ -356,23 +360,162 @@ pub fn title_with_switch(ui: &mut Ui, text: &str, label: &str, hint: &str, is_on
     });
 }
 
+/// Light and dark squares behind something see-through.
+pub fn checkerboard(painter: &Painter, rect: Rect, side: f32) {
+    painter.rect_filled(rect, 0.0, Color32::WHITE);
+    let [columns, rows] = [rect.width(), rect.height()].map(|length| (length / side).ceil() as usize);
+    for (column, row) in (0..columns).flat_map(|column| (0..rows).map(move |row| (column, row))) {
+        if (column + row) % 2 == 0 {
+            let square = Rect::from_min_size(rect.min + vec2(column as f32, row as f32) * side, Vec2::splat(side));
+            painter.rect_filled(square.intersect(rect), 0.0, Color32::from_gray(210));
+        }
+    }
+}
+
+/// Blends between colours that are evenly spaced from left to right, or from top to bottom.
+pub fn gradient(painter: &Painter, rect: Rect, axis: Axis, stops: &[Color32]) {
+    let mut mesh = Mesh::default();
+    for (i, color) in stops.iter().enumerate() {
+        let along = i as f32 / (stops.len() - 1) as f32;
+        let ends = match axis {
+            Axis::X => [vec2(along, 0.0), vec2(along, 1.0)],
+            Axis::Y => [vec2(0.0, along), vec2(1.0, along)],
+        };
+        for end in ends {
+            mesh.colored_vertex(rect.min + rect.size() * end, *color);
+        }
+        if i > 0 {
+            let next = i as u32 * 2;
+            mesh.add_triangle(next - 2, next - 1, next);
+            mesh.add_triangle(next - 1, next, next + 1);
+        }
+    }
+    painter.add(mesh);
+}
+
+/// Covers the corners of what was painted in `rect` with the colour of the panel.
+pub fn round_off(painter: &Painter, rect: Rect, radius: f32) {
+    painter.rect_stroke(rect, radius, Stroke::new(4.0, theme::PANEL), StrokeKind::Outside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_black_alpha(24)), StrokeKind::Inside);
+}
+
+pub fn color_handle(painter: &Painter, centre: Pos2, radius: f32, color: Color32) {
+    painter.circle_filled(centre + vec2(0.0, 0.5), radius + 1.0, Color32::from_black_alpha(60));
+    painter.circle_filled(centre, radius, Color32::WHITE);
+    painter.circle_filled(centre, radius - 2.5, color);
+}
+
+/// A slider from 0 to 1 on a bar that shows what it does. Returns whether it moved.
+pub fn color_slider(ui: &mut Ui, name: &str, value: &mut f32, stops: &[Color32], handle: Color32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), SLIDER), Sense::CLICK | Sense::DRAG);
+    // The handle stays inside the round ends.
+    let inner = rect.shrink2(vec2(SLIDER / 2.0, 0.0));
+    let pointed = response.interact_pointer_pos().map(|point| ((point.x - inner.left()) / inner.width()).clamp(0.0, 1.0));
+    let is_moved = pointed.is_some_and(|pointed| pointed != *value);
+    *value = pointed.unwrap_or(*value);
+    response.widget_info(|| WidgetInfo::slider(true, *value as f64, name));
+    let painter = ui.painter();
+    checkerboard(painter, rect, SLIDER / 2.0);
+    let (first, last) = (stops[0], stops[stops.len() - 1]);
+    gradient(painter, rect.with_max_x(inner.left()), Axis::X, &[first; 2]);
+    gradient(painter, inner, Axis::X, stops);
+    gradient(painter, rect.with_min_x(inner.right()), Axis::X, &[last; 2]);
+    round_off(painter, rect, SLIDER / 2.0);
+    color_handle(painter, pos2(inner.left() + *value * inner.width(), rect.center().y), SLIDER / 2.0, handle);
+    is_moved
+}
+
+/// Saturation to the right, brightness to the top. Hue and opacity below, and both as text.
+pub fn color_picker(ui: &mut Ui, color: &mut [f32; 4]) {
+    ui.set_width(PICKER.x);
+    ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+    ui.spacing_mut().interact_size.y = HEIGHT;
+    let [r, g, b, _] = *color;
+    // Greys have no hue and black has no saturation, so the last choice is kept beside the colour.
+    let id = ui.id().with("hue");
+    let kept: Option<([f32; 3], [f32; 3])> = ui.data(|data| data.get_temp(id));
+    let [mut hue, mut saturation, mut brightness] = match kept {
+        Some((rgb, hsv)) if rgb == [r, g, b] => hsv,
+        _ => hsv_from_rgb([r, g, b]).into(),
+    };
+    let opaque = |rgb: [f32; 3]| to_color32([rgb[0], rgb[1], rgb[2], 1.0]);
+    let pure = |hue: f32| opaque(rgb_from_hsv((hue, 1.0, 1.0)));
+
+    let (rect, response) = ui.allocate_exact_size(PICKER, Sense::CLICK | Sense::DRAG);
+    let pointed = response.interact_pointer_pos();
+    if let Some(point) = pointed {
+        let at = ((point - rect.min) / rect.size()).clamp(Vec2::ZERO, Vec2::splat(1.0));
+        (saturation, brightness) = (at.x, 1.0 - at.y);
+    }
+    gradient(ui.painter(), rect, Axis::X, &[Color32::WHITE, pure(hue)]);
+    gradient(ui.painter(), rect, Axis::Y, &[Color32::TRANSPARENT, Color32::BLACK]);
+    round_off(ui.painter(), rect, 8.0);
+    let centre = rect.min + rect.size() * vec2(saturation, 1.0 - brightness);
+    let shown = opaque(rgb_from_hsv((hue, saturation, brightness)));
+    color_handle(ui.painter(), rect.shrink(8.0).clamp(centre), 8.0, shown);
+
+    let hues = [0, 1, 2, 3, 4, 5, 6].map(|i| pure(i as f32 / 6.0));
+    let handle = pure(hue);
+    let is_turned = color_slider(ui, "Hue", &mut hue, &hues, handle);
+    if is_turned || pointed.is_some() {
+        // As precise as the code below shows it.
+        let rgb = rgb_from_hsv((hue, saturation, brightness)).map(|channel| (channel * 255.0).round() / 255.0);
+        color[..3].copy_from_slice(&rgb);
+        ui.data_mut(|data| data.insert_temp(id, (rgb, [hue, saturation, brightness])));
+    }
+
+    let whole = opaque([color[0], color[1], color[2]]);
+    let handle = Color32::WHITE.blend(to_color32(*color));
+    if color_slider(ui, "Opacity", &mut color[3], &[Color32::TRANSPARENT, whole], handle) {
+        color[3] = (color[3] * 100.0).round() / 100.0;
+    }
+    ui.horizontal(|ui| {
+        let mut code = whole.to_array()[..3].iter().fold(0, |code, channel| code << 8 | *channel as u32);
+        let field = DragValue::new(&mut code)
+            .range(0..=0xFFFFFF)
+            .speed(0.0)
+            .update_while_editing(false)
+            .custom_formatter(|code, _| format!("#{:06X}", code as u32))
+            .custom_parser(parse_color);
+        let width = ui.available_width() - VALUE - ui.spacing().item_spacing.x;
+        if ui.add_sized(vec2(width, HEIGHT), field).on_hover_cursor(CursorIcon::Text).changed() {
+            let channels = [16, 8, 0].map(|shift| (code >> shift & 0xFF) as f32 / 255.0);
+            color[..3].copy_from_slice(&channels);
+        }
+        percent(ui, &mut color[3], "Opacity");
+    });
+}
+
+/// Three or six hexadecimal digits, with or without a `#`. `None` if it is something else.
+pub fn parse_color(text: &str) -> Option<f64> {
+    let digits = text.trim().trim_start_matches('#');
+    let digits = match digits.len() {
+        3 => digits.chars().flat_map(|digit| [digit; 2]).collect(),
+        6 => digits.to_owned(),
+        _ => return None,
+    };
+    u32::from_str_radix(&digits, 16).ok().map(f64::from)
+}
+
 /// A wide sample of the color that opens a picker, with a checkerboard behind the right end if it is
-/// see-through. `None` gets `initial` when clicked.
-pub fn swatch(ui: &mut Ui, width: f32, name: &str, color: Option<Color32>, code: &str, initial: Color32) -> Option<Color32> {
+/// see-through. An invisible color becomes `initial` when clicked.
+pub fn swatch(ui: &mut Ui, width: f32, name: &str, value: &mut [f32; 4], initial: Color32) {
     let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::ColorButton, true, name));
     let painter = ui.painter();
     let border = if response.hovered() || response.has_focus() { theme::MUTED } else { theme::LINE };
-    let (fill, ink, text) = match color {
-        None => (theme::PANEL, theme::MUTED, "None"),
-        Some(color) => {
-            let behind = Color32::WHITE.blend(color);
-            let ink = if behind.intensity() > 0.6 { theme::INK } else { Color32::WHITE };
-            (behind, ink, code)
-        }
+    let color = to_color32(*value);
+    let is_visible = color.a() > 0;
+    let (fill, ink, text) = if is_visible {
+        let behind = Color32::WHITE.blend(color);
+        let ink = if behind.intensity() > 0.6 { theme::INK } else { Color32::WHITE };
+        let [r, g, b] = [0, 1, 2].map(|channel| (value[channel] * 255.0).round() as u8);
+        (behind, ink, format!("#{r:02X}{g:02X}{b:02X}"))
+    } else {
+        (theme::PANEL, theme::MUTED, "None".into())
     };
     painter.rect_filled(rect, 6.0, fill);
-    if let Some(color) = color.filter(|color| !color.is_opaque()) {
+    if is_visible && !color.is_opaque() {
         let side = HEIGHT / 4.0;
         for (column, row) in (0..8).flat_map(|column| (0..4).map(move |row| (column, row))).filter(|(column, row)| (column + row) % 2 == 0) {
             let corner = rect.right_top() + vec2(-(column + 1) as f32, row as f32) * side;
@@ -382,23 +525,17 @@ pub fn swatch(ui: &mut Ui, width: f32, name: &str, color: Option<Color32>, code:
     }
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0, border), StrokeKind::Inside);
     painter.text(rect.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), ink);
-    if color.is_none() {
-        if response.clicked() {
-            Popup::open_id(ui.ctx(), Popup::default_response_id(&response));
-            return Some(initial);
-        }
-        response.on_hover_text("Click to add");
-        return None;
+    if !is_visible && response.clicked() && !Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response)) {
+        *value = initial.to_normalized_gamma_f32();
     }
-    let mut picked = color?;
-    let is_changed = Popup::menu(&response)
+    Popup::from_toggle_button_response(&response)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.spacing_mut().slider_width = 200.0;
-            color_picker_color32(ui, &mut picked, Alpha::OnlyBlend)
-        })
-        .is_some_and(|popup| popup.inner);
-    is_changed.then_some(picked)
+        .frame(theme::card(12))
+        .gap(6.0)
+        .show(|ui| color_picker(ui, value));
+    if !is_visible {
+        response.on_hover_text("Click to add");
+    }
 }
 
 pub fn amount(ui: &mut Ui, width: f32, value: &mut f32, highest: f32, hint: &str) {

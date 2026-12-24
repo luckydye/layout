@@ -5,7 +5,7 @@ use crate::session::{Backend, Command, Connection, Session, Sizing, Slot};
 use crate::stage::{Mode, Stage};
 use crate::theme;
 use eframe::egui::{
-    self, Align2, Color32, ComboBox, DragValue, FontId, Frame, Popup, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, pos2,
+    self, Align2, Color32, ComboBox, DragValue, FontId, Frame, Popup, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2,
     vec2,
 };
 use layout_engine::constraint::{Axis, NodeId, Strength};
@@ -33,14 +33,12 @@ pub struct Overlay {
 }
 
 pub fn floating(ui: &Ui, id: &str, area: Rect, (position, pivot): (Pos2, Align2), add: impl FnOnce(&mut Ui)) {
-    let shadow = Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(36) };
-    let frame = Frame::new().fill(theme::PANEL).corner_radius(10).inner_margin(6).shadow(shadow);
     egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Middle)
         .fixed_pos(position)
         .pivot(pivot)
         .constrain_to(area.shrink(12.0))
-        .show(ui.ctx(), |ui| frame.show(ui, add));
+        .show(ui.ctx(), |ui| theme::card(6).show(ui, add));
 }
 
 impl Overlay {
@@ -421,7 +419,7 @@ pub fn element(ui: &mut Ui, session: &Session, mode: Mode, commands: &mut Vec<Co
                 properties.color(ui, "Text", &[Property::Text], &mut element, |ui, element, is_linked| {
                     let text = element.text.as_mut().expect("just checked");
                     if !is_linked {
-                        color(ui, controls::control_width(ui), "Text", &mut text.color, theme::INK);
+                        controls::swatch(ui, controls::control_width(ui), "Text", &mut text.color, theme::INK);
                     }
                     let field = DragValue::new(&mut text.size).range(8.0..=72.0).speed(0.25).max_decimals(0);
                     ui.add_sized(vec2(controls::VALUE, controls::HEIGHT), field).on_hover_text("Text size");
@@ -696,7 +694,7 @@ impl Properties<'_> {
             let fill = &mut element.style.fill;
             if !is_linked {
                 let [r, g, b] = [0, 1, 2].map(|channel| (fill[channel] * 255.0).round() as u8);
-                color(ui, controls::control_width(ui), "Fill", fill, Color32::from_rgb(r, g, b));
+                controls::swatch(ui, controls::control_width(ui), "Fill", fill, Color32::from_rgb(r, g, b));
             }
             controls::percent(ui, &mut fill[3], "Opacity. 0% removes the fill");
         });
@@ -706,7 +704,7 @@ impl Properties<'_> {
             let mut shown = if style.border_width > 0.0 { style.border } else { [0.0; 4] };
             let was_visible = shown[3] > 0.0;
             if !is_linked {
-                color(ui, controls::control_width(ui), "Border", &mut shown, theme::INK);
+                controls::swatch(ui, controls::control_width(ui), "Border", &mut shown, theme::INK);
             }
             if shown[3] > 0.0 {
                 style.border = shown;
@@ -783,7 +781,7 @@ pub fn variable_line(
             }
         }
         match &mut edited.value {
-            Value::Color(value) => color(ui, 84.0, &variable.name, value, theme::INK),
+            Value::Color(value) => controls::swatch(ui, 84.0, &variable.name, value, theme::INK),
             Value::Distance(value) => {
                 let field = DragValue::new(value).range(0.0..=2000.0).speed(0.25).max_decimals(1).update_while_editing(false);
                 let field = field.custom_formatter(|value, _| ((value * 10.0).round() / 10.0).to_string());
@@ -799,14 +797,6 @@ pub fn variable_line(
     });
     if edited != *variable {
         commands.push(Command::SetVariable(id, edited));
-    }
-}
-
-pub fn color(ui: &mut Ui, width: f32, name: &str, value: &mut [f32; 4], initial: Color32) {
-    let [r, g, b, a] = value.map(|channel| (channel * 255.0).round() as u8);
-    let shown = (a > 0).then(|| Color32::from_rgba_unmultiplied(r, g, b, a));
-    if let Some(picked) = controls::swatch(ui, width, name, shown, &format!("#{r:02X}{g:02X}{b:02X}"), initial) {
-        *value = picked.to_srgba_unmultiplied().map(|channel| channel as f32 / 255.0);
     }
 }
 

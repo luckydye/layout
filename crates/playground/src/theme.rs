@@ -1,4 +1,4 @@
-use eframe::egui::{Color32, Context, CornerRadius, Margin, Stroke, Theme, Visuals, vec2};
+use eframe::egui::{Color32, Context, CornerRadius, Frame, Margin, Shadow, Stroke, Theme, Visuals, vec2};
 
 pub const DESK: Color32 = Color32::from_rgb(0xE9, 0xE5, 0xDC);
 pub const DESK_DOT: Color32 = Color32::from_rgb(0xD3, 0xCD, 0xC0);
@@ -13,6 +13,12 @@ pub const DISABLED: Color32 = Color32::from_rgb(0xC4, 0xBE, 0xB2);
 pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x62, 0xC9);
 pub const SPRING: Color32 = Color32::from_rgb(0x2E, 0x8B, 0x74);
 pub const DANGER: Color32 = Color32::from_rgb(0xC8, 0x3A, 0x2B);
+
+/// Floats above the canvas.
+pub fn card(margin: i8) -> Frame {
+    let shadow = Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(36) };
+    Frame::new().fill(PANEL).corner_radius(10).inner_margin(margin).shadow(shadow)
+}
 
 pub fn apply(ctx: &Context) {
     ctx.set_theme(Theme::Light);
