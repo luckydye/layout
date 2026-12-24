@@ -316,7 +316,7 @@ impl Stage {
                 let [left, top, right, bottom] = session.rect(*id);
                 let start = [right - left, bottom - top];
                 let Element { position: origin, hold, padding, .. } = *session.document.element(*id);
-                let snaps = session.snaps(ui.ctx(), *id, sides.map(|side| side != 0.0));
+                let snaps = session.snaps(*id, sides.map(|side| side != 0.0));
                 self.drag = Some(Drag { id: *id, grip: Grip::Resize(*sides), pointer, start, origin, snaps, hold, padding });
             } else if let Some((id, _, corner)) = rounding_at(point) {
                 let [left, top, right, bottom] = session.rect(*id);

@@ -1,12 +1,12 @@
 //! All state and logic of the playground. The UI reads a `Session` and sends it `Command`s.
 
-use crate::text::{EguiShaper, Glyphs};
+use crate::text::{EguiShaper, Glyphs, app_fonts};
 use eframe::egui::Context;
 use layout_engine::constraint::{Anchor, Axis, Constraint, NodeId, Relation, Rule, Strength, anchor};
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Element, Extent, Hold, Layout, Material, Preferred, Style};
 use layout_engine::lower::{check, check_element, is_filled, lower_part, main_axis, relower};
-use layout_engine::parts::{Part, Parts};
+use layout_engine::parts::{Changes, Part, Parts};
 use layout_engine::plan::Plan;
 use layout_engine::problem::NONE;
 use layout_engine::render_graph::{paint_order, render_graph};
@@ -14,6 +14,7 @@ use layout_engine::scenes::{SAND, scenes};
 use layout_engine::variables::{Property, Value, Variable, VariableId};
 use layout_gpu::renderer::{Camera, Picture, RenderPipelines, Scene};
 use layout_gpu::solver::{GpuSolver, Pipelines, Report};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -189,6 +190,7 @@ pub struct Session {
     /// By root. Trees that change lose theirs until the next `redraw`.
     pub pictures: HashMap<NodeId, Picture>,
     pub glyphs: Glyphs,
+    pub shaper: EguiShaper,
     pub scene: Arc<Scene>,
 }
 
@@ -221,23 +223,25 @@ impl Session {
             conflicts: vec![],
             pictures: HashMap::new(),
             glyphs,
+            shaper: EguiShaper(RefCell::new(app_fonts(ctx))),
             scene,
         };
-        session.compile(ctx, &BTreeSet::new());
+        session.compile(&BTreeSet::new());
         session.redraw(ctx, glyph_scale);
-        session.solve();
+        session.solve(None);
         session
     }
 
     /// Applies commands and advances the layout. `press` identifies the current pointer press.
     pub fn update(&mut self, ctx: &Context, commands: Vec<Command>, press: Option<f64>, glyph_scale: f32) {
+        self.shaper.begin_pass();
         let mut has_changed = false;
         let mut is_replaced = false;
         // The layout is compiled after every command, because the next one may look at it.
         for command in commands {
             // Dragging sends one of these per frame, so it avoids work on the whole document.
             if let Command::Replace(id, element) = command {
-                is_replaced |= self.replace(ctx, id, *element, press);
+                is_replaced |= self.replace(id, *element, press);
                 continue;
             }
             let before = self.document.clone();
@@ -274,19 +278,26 @@ impl Session {
                 self.pictures.clear();
             }
             self.selection.retain(|id| self.document.elements.contains_key(id));
-            self.compile(ctx, &edited);
+            self.compile(&edited);
+        }
+        let needs_solve = has_changed || is_replaced || self.is_moving;
+        // Between edits the layout must not depend on how it came about.
+        let is_settling = press.is_none() && !(self.is_animated && needs_solve) && self.parts.is_warm();
+        if is_settling {
+            let changes = self.parts.restart(&self.document);
+            self.upload(&changes);
         }
         let is_missing = self.pictures.len() != self.document.roots.len();
         if has_changed || is_missing || !self.glyphs.is_sharp(ctx, glyph_scale) {
             self.redraw(ctx, glyph_scale);
         }
-        if has_changed || is_replaced || self.is_moving {
-            self.solve();
+        if needs_solve || is_settling {
+            self.solve((self.is_animated && !is_settling).then_some(FRAME_TIME));
         }
     }
 
     /// Edits one element in place. Returns whether anything changed.
-    pub fn replace(&mut self, ctx: &Context, id: NodeId, mut element: Element, press: Option<f64>) -> bool {
+    pub fn replace(&mut self, id: NodeId, mut element: Element, press: Option<f64>) -> bool {
         element.unlink_changed(&self.document.variables);
         if *self.document.element(id) == element {
             return false;
@@ -312,10 +323,11 @@ impl Session {
 
         let root = self.document.root_of(id);
         let key = self.parts.keys[&root];
-        let lowered = &mut self.parts.parts.get_mut(&key).expect("every key has a part").lowered;
-        match relower(&self.document, &EguiShaper(ctx), lowered, id) {
-            Some(rows) => self.solver.update(&self.gpu.queue, key, &lowered.problem, &rows),
-            None => self.compile(ctx, &BTreeSet::from([root])),
+        let part = self.parts.parts.get_mut(&key).expect("every key has a part");
+        part.is_warm = true;
+        match relower(&self.document, &self.shaper, &mut part.lowered, id) {
+            Some(rows) => self.solver.update(&self.gpu.queue, key, &part.lowered.problem, &rows),
+            None => self.compile(&BTreeSet::from([root])),
         }
         if is_restyled {
             self.pictures.remove(&root);
@@ -653,17 +665,22 @@ impl Session {
     }
 
     /// Compiles the parts that an edit changed. `edited` are the roots of the elements that differ.
-    pub fn compile(&mut self, ctx: &Context, edited: &BTreeSet<NodeId>) {
-        let changes = self.parts.update(&self.document, edited, &EguiShaper(ctx));
-        self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, &changes);
+    pub fn compile(&mut self, edited: &BTreeSet<NodeId>) {
+        let changes = self.parts.update(&self.document, edited, &self.shaper);
+        self.upload(&changes);
+        self.pictures.retain(|root, _| self.parts.keys.contains_key(root));
+        self.conflicts.retain(|conflict| self.parts.parts.contains_key(&conflict.part));
+    }
+
+    /// Gives the solver what changed, and drops the pictures of it.
+    pub fn upload(&mut self, changes: &Changes) {
+        self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, changes);
         // They may be somewhere else in the solver, or have other words.
         for key in changes.added.iter().chain(&changes.revalued) {
             for root in &self.parts.parts[key].lowered.roots {
                 self.pictures.remove(root);
             }
         }
-        self.pictures.retain(|root, _| self.parts.keys.contains_key(root));
-        self.conflicts.retain(|conflict| self.parts.parts.contains_key(&conflict.part));
     }
 
     /// Draws the trees that have no picture, and puts all of them together.
@@ -687,8 +704,9 @@ impl Session {
         self.scene = Arc::new(scene);
     }
 
-    pub fn solve(&mut self) {
-        let settings = Settings { time_step: self.is_animated.then_some(FRAME_TIME), ..Settings::REST };
+    /// Advances by a time step, or all the way to rest without one.
+    pub fn solve(&mut self, time_step: Option<f64>) {
+        let settings = Settings { time_step, ..Settings::REST };
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let start = Instant::now();
         let mut movement: f64 = 0.0;
@@ -720,7 +738,7 @@ impl Session {
                 }
             }
         }
-        self.is_moving = self.is_animated && movement > 0.02;
+        self.is_moving = time_step.is_some() && movement > 0.02;
         self.conflicts.retain(|conflict| self.report.solved.binary_search(&conflict.part).is_err());
         let found = self.report.solved.iter().flat_map(|key| find_conflicts(*key, &self.parts.parts[key]));
         self.conflicts.extend(found);
@@ -959,7 +977,7 @@ impl Session {
 
     /// The sizes `id` would have if it fitted its content or filled its container, for each of the
     /// given axes.
-    pub fn snaps(&self, ctx: &Context, id: NodeId, axes: [bool; 2]) -> [[Option<Snap>; 2]; 2] {
+    pub fn snaps(&self, id: NodeId, axes: [bool; 2]) -> [[Option<Snap>; 2]; 2] {
         let options = Axis::BOTH.map(|axis| {
             let options = if axes[axis as usize] { self.sizings(id, axis) } else { vec![] };
             // Filling a free container also moves the element, so a resize cannot end there.
@@ -982,7 +1000,7 @@ impl Session {
                     self.set_sizing(document.element_mut(id), axis, *sizing);
                 }
             }
-            let problem = lower_part(&document, &part.roots, constraints, &EguiShaper(ctx)).problem;
+            let problem = lower_part(&document, &part.roots, constraints, &self.shaper).problem;
             let solution = solve(&problem, &Plan::new(&problem), &mut State::new(&problem), Settings::REST);
             let base = problem.index[&id] * 4;
             for axis in 0..2 {

@@ -4,6 +4,7 @@ use crate::session::Gpu;
 use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{Color32, Context, FontId};
 use eframe::wgpu;
+use std::cell::RefCell;
 use layout_engine::lower::{Lowered, Shaper};
 use layout_engine::render_graph::{DrawItem, Paint};
 use layout_gpu::renderer::{Atlas, Glyph, upload_atlas};
@@ -12,21 +13,38 @@ use layout_gpu::renderer::{Atlas, Glyph, upload_atlas};
 pub const MEASURE_SCALE: f32 = 4.0;
 pub const LEADING: f64 = 1.18;
 
-pub struct EguiShaper<'a>(pub &'a Context);
+/// Fonts with the definitions of the app.
+pub fn app_fonts(ctx: &Context) -> Fonts {
+    ctx.fonts(|fonts| Fonts::new(*fonts.options(), fonts.definitions().clone()))
+}
 
-impl Shaper for EguiShaper<'_> {
+/// Measures at one pixel per point whatever the screen has, because widths decide where lines break and
+/// a document has to look the same on every screen.
+pub struct EguiShaper(pub RefCell<Fonts>);
+
+impl EguiShaper {
+    /// Forgets texts that are gone.
+    pub fn begin_pass(&mut self) {
+        let fonts = self.0.get_mut();
+        fonts.begin_pass(*fonts.options());
+    }
+}
+
+impl Shaper for EguiShaper {
     fn word_width(&self, word: &str, size: f32) -> f64 {
         let font = FontId::proportional(size * MEASURE_SCALE);
-        let width = self.0.fonts_mut(|fonts| match word {
+        let mut fonts = self.0.borrow_mut();
+        let mut fonts = fonts.with_pixels_per_point(1.0);
+        let width = match word {
             " " => fonts.glyph_width(&font, ' '),
             _ => fonts.layout_no_wrap(word.into(), font, Color32::WHITE).size().x,
-        });
+        };
         (width / MEASURE_SCALE) as f64
     }
 
     fn line_height(&self, size: f32) -> f64 {
         let font = FontId::proportional(size * MEASURE_SCALE);
-        self.0.fonts_mut(|fonts| fonts.row_height(&font) / MEASURE_SCALE) as f64 * LEADING
+        (self.0.borrow_mut().with_pixels_per_point(1.0).row_height(&font) / MEASURE_SCALE) as f64 * LEADING
     }
 }
 
@@ -41,7 +59,7 @@ pub struct Glyphs {
 
 impl Glyphs {
     pub fn new(ctx: &Context, gpu: &Gpu, scale: f32) -> Glyphs {
-        let mut fonts = ctx.fonts(|fonts| Fonts::new(*fonts.options(), fonts.definitions().clone()));
+        let mut fonts = app_fonts(ctx);
         let atlas = upload(gpu, &mut fonts);
         Glyphs { fonts, scale, pixels_per_point: ctx.pixels_per_point(), atlas }
     }

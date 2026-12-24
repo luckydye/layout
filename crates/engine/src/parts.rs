@@ -16,6 +16,8 @@ pub struct Part {
     pub plan: Arc<Plan>,
     pub state: State,
     pub forces: Vec<f64>,
+    /// Whether the state goes back to an earlier layout, and with it to the edits that led there.
+    pub is_warm: bool,
 }
 
 /// Everything a plan is made from.
@@ -104,25 +106,43 @@ impl Parts {
             let structure_fits = |part: &Part| lowered.problem.has_structure_of(&part.lowered.problem);
             if old.get(&key).is_some_and(structure_fits) {
                 let part = old.remove(&key).expect("just looked at");
-                self.parts.insert(key, Part { lowered, ..part });
+                self.parts.insert(key, Part { lowered, is_warm: true, ..part });
                 changes.revalued.push(key);
                 continue;
             }
             let plan = self.plans.entry(Structure::of(&lowered.problem)).or_insert_with(|| Arc::new(Plan::new(&lowered.problem)));
             let mut x = estimate(document, &lowered);
+            let mut is_warm = false;
             for (node, id) in lowered.problem.nodes.iter().enumerate() {
                 if let Some(place) = places.get(id) {
                     x[node * 4..node * 4 + 4].copy_from_slice(place);
+                    is_warm = true;
                 }
             }
             let state = State::at(&lowered.problem, x);
-            let part = Part { forces: vec![0.0; lowered.problem.rows.len()], plan: plan.clone(), state, lowered };
+            let part = Part { forces: vec![0.0; lowered.problem.rows.len()], plan: plan.clone(), state, lowered, is_warm };
             self.parts.insert(key, part);
             changes.added.push(key);
         }
         changes.removed = old.into_keys().collect();
         self.plans.retain(|_, plan| Arc::strong_count(plan) > 1);
         changes
+    }
+
+    pub fn is_warm(&self) -> bool {
+        self.parts.values().any(|part| part.is_warm)
+    }
+
+    /// Puts warm parts back to where they would start in a document that was just opened. Some layouts can
+    /// rest in more than one place, and this way equal documents always come to rest in the same one.
+    pub fn restart(&mut self, document: &Document) -> Changes {
+        let mut restarted = vec![];
+        for (key, part) in self.parts.iter_mut().filter(|(_, part)| part.is_warm) {
+            part.state = State::at(&part.lowered.problem, estimate(document, &part.lowered));
+            part.is_warm = false;
+            restarted.push(*key);
+        }
+        Changes { removed: restarted.clone(), added: restarted, revalued: vec![] }
     }
 }
 
