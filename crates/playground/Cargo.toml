@@ -1,0 +1,10 @@
+[package]
+name = "playground"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+layout-engine = { path = "../engine" }
+layout-gpu = { path = "../gpu" }
+wgpu = "30"

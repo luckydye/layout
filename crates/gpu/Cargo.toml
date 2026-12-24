@@ -1,0 +1,12 @@
+[package]
+name = "layout-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+layout-engine = { path = "../engine" }
+wgpu = "30"
+
+[dev-dependencies]
+pollster = "0.4"

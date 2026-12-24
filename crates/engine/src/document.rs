@@ -1,0 +1,330 @@
+//! The element tree: ownership, semantics and authored intent. It never contains resolved geometry.
+
+use crate::constraint::{Constraint, NodeId};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    /// Resistance to leaving the authored position. Infinite means pinned.
+    pub stiffness: f64,
+    /// How readily the element shrinks below its preferred size. 0 is rigid.
+    pub compliance: f64,
+    /// How readily the element grows beyond its preferred size. 0 is rigid.
+    pub expansion: f64,
+    /// Velocity lost per second while animating.
+    pub damping: f64,
+    /// Inertia while animating.
+    pub mass: f64,
+}
+
+impl Material {
+    pub const RIGID: Material =
+        Material { stiffness: 1.0, compliance: 0.0, expansion: 0.0, damping: 18.0, mass: 0.002 };
+    pub const ELASTIC: Material = Material { compliance: 1.0, expansion: 0.5, ..Material::RIGID };
+    pub const FLUID: Material = Material { compliance: 2.0, expansion: 1.0, ..Material::RIGID };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Preferred {
+    Px(f64),
+    /// As small as the content allows. For text this is the unwrapped width and the wrapped height.
+    Content,
+    /// No preference: constraints alone decide, for example an aspect ratio.
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extent {
+    pub preferred: Preferred,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Extent {
+    pub const CONTENT: Extent = Extent { preferred: Preferred::Content, min: 0.0, max: f64::INFINITY };
+
+    pub const ANY: Extent = Extent { preferred: Preferred::Any, ..Extent::CONTENT };
+
+    pub fn px(value: f64) -> Extent {
+        Extent { preferred: Preferred::Px(value), ..Extent::CONTENT }
+    }
+
+    pub fn bounded(self, min: f64, max: f64) -> Extent {
+        assert!(min <= max, "min {min} exceeds max {max}");
+        Extent { min, max, ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    /// Fills the cross axis. Children with a size of their own stay at the start, as in CSS.
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Track {
+    Px(f64),
+    Fr(f64),
+    Content,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub column: usize,
+    pub row: usize,
+    pub column_span: usize,
+    pub row_span: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Layout {
+    /// Children sit at their authored position relative to this element.
+    Free,
+    Row { gap: f64, justify: Justify, align: Align },
+    Column { gap: f64, justify: Justify, align: Align },
+    /// Left to right, breaking into lines.
+    Wrap { gap: f64 },
+    /// Children without a `cell` are placed in source order.
+    Grid { columns: Vec<Track>, rows: Vec<Track>, gap: f64 },
+}
+
+impl Layout {
+    pub fn gap_mut(&mut self) -> Option<&mut f64> {
+        match self {
+            Layout::Free => None,
+            Layout::Row { gap, .. } | Layout::Column { gap, .. } | Layout::Wrap { gap } | Layout::Grid { gap, .. } => {
+                Some(gap)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Group,
+    Heading,
+    Paragraph,
+    Button,
+    Image,
+    List,
+    ListItem,
+    Navigation,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Semantics {
+    pub role: Role,
+    pub label: String,
+    pub description: String,
+    pub focusable: bool,
+    /// Lower comes first. Equal values keep tree order.
+    pub tab_order: i32,
+    pub visible: bool,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    pub fill: [f32; 4],
+    pub border: [f32; 4],
+    pub border_width: f32,
+    pub radius: f32,
+    pub shadow: f32,
+    /// Blurs what is behind the box. Shows where the fill is not opaque.
+    pub blur: f32,
+    pub clip: bool,
+    pub z: i32,
+}
+
+impl Style {
+    pub const NONE: Style = Style {
+        fill: [1.0, 1.0, 1.0, 0.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        shadow: 0.0,
+        blur: 0.0,
+        clip: false,
+        z: 0,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Text {
+    pub content: String,
+    pub size: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Element {
+    pub name: String,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    /// Relative to the parent. Only used by roots and children of `Layout::Free`.
+    pub position: [f64; 2],
+    pub size: [Extent; 2],
+    pub padding: f64,
+    pub material: Material,
+    pub layout: Layout,
+    pub cell: Option<Cell>,
+    pub text: Option<Text>,
+    pub style: Style,
+    pub semantics: Semantics,
+}
+
+impl Element {
+    pub fn new(name: &str) -> Element {
+        Element {
+            name: name.into(),
+            parent: None,
+            children: vec![],
+            position: [0.0; 2],
+            size: [Extent::CONTENT; 2],
+            padding: 0.0,
+            material: Material::RIGID,
+            layout: Layout::Free,
+            cell: None,
+            text: None,
+            style: Style::NONE,
+            semantics: Semantics {
+                role: Role::Group,
+                label: name.into(),
+                description: String::new(),
+                focusable: false,
+                tab_order: 0,
+                visible: true,
+                disabled: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Document {
+    pub elements: BTreeMap<NodeId, Element>,
+    pub roots: Vec<NodeId>,
+    pub constraints: Vec<Constraint>,
+    pub next_id: NodeId,
+}
+
+impl Document {
+    pub fn add(&mut self, parent: Option<NodeId>, element: Element) -> NodeId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.elements.insert(id, Element { parent: None, children: vec![], ..element });
+        self.attach(id, parent, None);
+        id
+    }
+
+    pub fn siblings(&self, parent: Option<NodeId>) -> &[NodeId] {
+        parent.map_or(&self.roots, |parent| &self.element(parent).children)
+    }
+
+    /// Inserts in front of the sibling `before`, or at the end.
+    pub fn attach(&mut self, id: NodeId, parent: Option<NodeId>, before: Option<NodeId>) {
+        self.element_mut(id).parent = parent;
+        let siblings = match parent {
+            Some(parent) => &mut self.element_mut(parent).children,
+            None => &mut self.roots,
+        };
+        let index = before.map_or(siblings.len(), |before| {
+            siblings.iter().position(|sibling| *sibling == before).expect("`before` is a child of `parent`")
+        });
+        siblings.insert(index, id);
+    }
+
+    pub fn detach(&mut self, id: NodeId) {
+        let siblings = match self.element(id).parent {
+            Some(parent) => &mut self.element_mut(parent).children,
+            None => &mut self.roots,
+        };
+        siblings.retain(|sibling| *sibling != id);
+    }
+
+    /// Changes ownership and semantics. Spatial constraints are untouched on purpose.
+    pub fn reparent(&mut self, id: NodeId, parent: Option<NodeId>, before: Option<NodeId>) {
+        if let Some(parent) = parent {
+            assert!(!self.subtree(id).contains(&parent), "cannot move an element into itself");
+        }
+        self.detach(id);
+        self.attach(id, parent, before);
+    }
+
+    /// Removes an element, its descendants and every constraint that mentions them.
+    pub fn remove(&mut self, id: NodeId) {
+        let removed = self.subtree(id);
+        self.detach(id);
+        self.constraints.retain(|c| c.rule.nodes().iter().all(|node| !removed.contains(node)));
+        for node in removed {
+            self.elements.remove(&node);
+        }
+    }
+
+    pub fn element(&self, id: NodeId) -> &Element {
+        self.elements.get(&id).unwrap_or_else(|| panic!("element {id} does not exist"))
+    }
+
+    pub fn element_mut(&mut self, id: NodeId) -> &mut Element {
+        self.elements.get_mut(&id).unwrap_or_else(|| panic!("element {id} does not exist"))
+    }
+
+    /// The element and its descendants, parents first.
+    pub fn subtree(&self, id: NodeId) -> Vec<NodeId> {
+        let mut found = vec![id];
+        for child in &self.element(id).children {
+            found.extend(self.subtree(*child));
+        }
+        found
+    }
+}
+
+/// One node of the accessibility tree, derived only from the element tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessNode {
+    pub id: NodeId,
+    pub semantics: Semantics,
+    pub text: Option<String>,
+    pub children: Vec<AccessNode>,
+}
+
+pub fn accessibility_tree(document: &Document) -> Vec<AccessNode> {
+    access_nodes(document, &document.roots)
+}
+
+pub fn access_nodes(document: &Document, ids: &[NodeId]) -> Vec<AccessNode> {
+    ids.iter()
+        .map(|id| (*id, document.element(*id)))
+        .filter(|(_, element)| element.semantics.visible)
+        .map(|(id, element)| AccessNode {
+            id,
+            semantics: element.semantics.clone(),
+            text: element.text.as_ref().map(|text| text.content.clone()),
+            children: access_nodes(document, &element.children),
+        })
+        .collect()
+}
+
+pub fn tab_sequence(document: &Document) -> Vec<NodeId> {
+    let mut found = vec![];
+    let mut pending: Vec<AccessNode> = accessibility_tree(document).into_iter().rev().collect();
+    while let Some(node) = pending.pop() {
+        if node.semantics.focusable && !node.semantics.disabled {
+            found.push((node.semantics.tab_order, node.id));
+        }
+        pending.extend(node.children.into_iter().rev());
+    }
+    found.sort_by_key(|(order, _)| *order);
+    found.into_iter().map(|(_, id)| id).collect()
+}
