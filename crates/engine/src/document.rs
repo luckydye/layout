@@ -1,6 +1,7 @@
 //! The element tree: ownership, semantics and authored intent. It never contains resolved geometry.
 
-use crate::constraint::{Constraint, NodeId};
+use crate::constraint::{Axis, Constraint, NodeId};
+use crate::variables::{Property, Variable, VariableId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -101,6 +102,10 @@ pub enum Layout {
 }
 
 impl Layout {
+    pub fn gap(&self) -> Option<f64> {
+        self.clone().gap_mut().map(|gap| *gap)
+    }
+
     pub fn gap_mut(&mut self) -> Option<&mut f64> {
         match self {
             Layout::Free => None,
@@ -225,16 +230,24 @@ pub struct Element {
     /// Only used by children of `Layout::Free`.
     pub hold: [Hold; 2],
     pub size: [Extent; 2],
-    pub padding: f64,
+    /// Left, top, right and bottom, like rectangles.
+    pub padding: [f64; 4],
     pub material: Material,
     pub layout: Layout,
     pub cell: Option<Cell>,
     pub text: Option<Text>,
     pub style: Style,
     pub semantics: Semantics,
+    /// Properties that follow a variable. They always have its value.
+    pub links: BTreeMap<Property, VariableId>,
 }
 
 impl Element {
+    /// The padding before and after the children.
+    pub fn paddings(&self, axis: Axis) -> [f64; 2] {
+        [self.padding[axis as usize], self.padding[axis as usize + 2]]
+    }
+
     pub fn new(name: &str) -> Element {
         Element {
             name: name.into(),
@@ -243,7 +256,7 @@ impl Element {
             position: [0.0; 2],
             hold: [Hold::Position; 2],
             size: [Extent::CONTENT; 2],
-            padding: 0.0,
+            padding: [0.0; 4],
             material: Material::RIGID,
             layout: Layout::Free,
             cell: None,
@@ -258,6 +271,7 @@ impl Element {
                 visible: true,
                 disabled: false,
             },
+            links: BTreeMap::new(),
         }
     }
 }
@@ -268,6 +282,7 @@ pub struct Document {
     pub elements: BTreeMap<NodeId, Arc<Element>>,
     pub roots: Vec<NodeId>,
     pub constraints: Vec<Constraint>,
+    pub variables: BTreeMap<VariableId, Variable>,
     pub next_id: NodeId,
 }
 

@@ -128,7 +128,8 @@ cargo test --release --no-fail-fast                               # GPU against 
   [Taffy](https://github.com/DioxusLabs/taffy) and **currently fails**. Many of them do not fit
   their container, and nearly all differ somewhere. With a single level of nesting, about four in five
   match. We know of two causes: the solver can stop while forces are still building up, and elements may
-  get smaller than their padding.
+  get smaller than their padding. Where everything has room, `matches_css_flexbox_with_room` finds no
+  difference.
 - **Large trees.** A part is compiled as a whole when its structure changes. With 1,000 cards inside one
   frame instead of side by side, adding an element takes about 50 ms.
 - **More than one answer.** "Never overlap" moves elements in the direction that needs the least

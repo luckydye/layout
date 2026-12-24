@@ -73,6 +73,7 @@ pub struct Drag {
     pub snaps: [[Option<Snap>; 2]; 2],
     /// What held the element when the drag began.
     pub hold: [Hold; 2],
+    pub padding: [f64; 4],
 }
 
 pub struct Stage {
@@ -314,34 +315,34 @@ impl Stage {
             if let Some((id, _, sides)) = grip_at(point) {
                 let [left, top, right, bottom] = session.rect(*id);
                 let start = [right - left, bottom - top];
-                let Element { position: origin, hold, .. } = *session.document.element(*id);
+                let Element { position: origin, hold, padding, .. } = *session.document.element(*id);
                 let snaps = session.snaps(ui.ctx(), *id, sides.map(|side| side != 0.0));
-                self.drag = Some(Drag { id: *id, grip: Grip::Resize(*sides), pointer, start, origin, snaps, hold });
+                self.drag = Some(Drag { id: *id, grip: Grip::Resize(*sides), pointer, start, origin, snaps, hold, padding });
             } else if let Some((id, _, corner)) = rounding_at(point) {
                 let [left, top, right, bottom] = session.rect(*id);
                 let element = session.document.element(*id);
                 let radius = (element.style.radius as f64).min((right - left).min(bottom - top) / 2.0);
-                let (start, origin, hold) = ([radius; 2], element.position, element.hold);
-                self.drag = Some(Drag { id: *id, grip: Grip::Round(*corner), pointer, start, origin, snaps: [[None; 2]; 2], hold });
+                let (start, origin, hold, padding) = ([radius; 2], element.position, element.hold, element.padding);
+                self.drag = Some(Drag { id: *id, grip: Grip::Round(*corner), pointer, start, origin, snaps: [[None; 2]; 2], hold, padding });
             } else if let Some((id, _, grip @ Grip::Space { kind, .. })) = space_at(point) {
                 let mut element = session.document.element(*id).clone();
                 let value = match kind {
-                    Spacing::Padding => element.padding,
+                    Spacing::Padding(side) => element.padding[*side],
                     Spacing::Gap => *element.layout.gap_mut().expect("only containers with a gap have gap zones"),
                 };
-                let hold = element.hold;
-                self.drag = Some(Drag { id: *id, grip: *grip, pointer, start: [value; 2], origin: element.position, snaps: [[None; 2]; 2], hold });
+                let Element { hold, padding, .. } = element;
+                self.drag = Some(Drag { id: *id, grip: *grip, pointer, start: [value; 2], origin: element.position, snaps: [[None; 2]; 2], hold, padding });
             } else if let Some(hit) = session.hit_test(pointer) {
                 let corner = |id| [session.rect(id)[0], session.rect(id)[1]];
                 if let Some(id) = session.reorderable(hit) {
-                    let hold = session.document.element(id).hold;
-                    self.drag = Some(Drag { id, grip: Grip::Reorder, pointer, start: pointer, origin: corner(id), snaps: [[None; 2]; 2], hold });
+                    let Element { hold, padding, .. } = *session.document.element(id);
+                    self.drag = Some(Drag { id, grip: Grip::Reorder, pointer, start: pointer, origin: corner(id), snaps: [[None; 2]; 2], hold, padding });
                     return;
                 }
                 let id = session.movable(hit);
                 commands.push(Command::Select { id: Some(id), extend: false });
-                let Element { position: start, hold, .. } = *session.document.element(id);
-                self.drag = Some(Drag { id, grip: Grip::Move, pointer, start, origin: corner(id), snaps: [[None; 2]; 2], hold });
+                let Element { position: start, hold, padding, .. } = *session.document.element(id);
+                self.drag = Some(Drag { id, grip: Grip::Move, pointer, start, origin: corner(id), snaps: [[None; 2]; 2], hold, padding });
             }
         }
         if let (Some(drag), Some(point)) = (self.drag, response.interact_pointer_pos()) {
@@ -398,7 +399,13 @@ impl Stage {
                     Grip::Space { kind, axis: along, sign } if along == axis => {
                         let space = (drag.start[axis] + delta * sign).round().clamp(0.0, 500.0);
                         match kind {
-                            Spacing::Padding => element.padding = space,
+                            Spacing::Padding(dragged) => {
+                                let modifiers = ui.input(|input| input.modifiers);
+                                let follows = |side: usize| {
+                                    side == dragged || modifiers.shift || (modifiers.alt && side % 2 == dragged % 2)
+                                };
+                                element.padding = [0, 1, 2, 3].map(|side| if follows(side) { space } else { drag.padding[side] });
+                            }
                             Spacing::Gap => *element.layout.gap_mut().expect("the container has a gap") = space,
                         }
                     }
@@ -513,7 +520,10 @@ impl Stage {
                 Some(Drag { grip: Grip::Space { kind, .. }, .. }) => {
                     let element = session.document.element(*id);
                     match kind {
-                        Spacing::Padding => format!("{name}   padding {:.0}", element.padding),
+                        Spacing::Padding(side) => {
+                            let place = ["left", "top", "right", "bottom"][side];
+                            format!("{name}   {place} padding {:.0}", element.padding[side])
+                        }
                         Spacing::Gap => {
                             let gap = *element.layout.clone().gap_mut().expect("the container has a gap");
                             format!("{name}   gap {gap:.0}")

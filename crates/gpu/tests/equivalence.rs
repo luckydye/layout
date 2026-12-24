@@ -14,7 +14,15 @@ fn gpu_matches_reference() {
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("a GPU device");
     let pipelines = Pipelines::new(&device);
-    for (name, document) in scenes() {
+    let lopsided = scenes().into_iter().map(|(name, mut document)| {
+        for id in document.elements.keys().copied().collect::<Vec<_>>() {
+            let element = document.element_mut(id);
+            element.padding[0] += 5.0;
+            element.padding[3] += 3.0;
+        }
+        (name, document)
+    });
+    for (name, document) in scenes().into_iter().chain(lopsided) {
         let lowered = lower(&document, &FixedWidthShaper);
         let start = estimate(&document, &lowered);
         let problem = lowered.problem;

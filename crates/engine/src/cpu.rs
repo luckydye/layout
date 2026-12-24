@@ -85,8 +85,9 @@ pub fn break_lines(
     size_of: impl Fn(&FlowItem) -> [f64; 2],
     mut place: impl FnMut(usize, [f64; 2]),
 ) -> f64 {
+    let [start, above, end, below] = flow.padding;
     // The slack keeps content that defines its own container width on one line.
-    let available = width - 2.0 * flow.padding + 0.01;
+    let available = width - start - end + 0.01;
     let (mut left, mut top, mut line_height) = (0.0, 0.0, 0.0_f64);
     for i in flow.items.clone() {
         let item = &problem.flow_items[i];
@@ -96,11 +97,11 @@ pub fn break_lines(
             left = 0.0;
             line_height = 0.0;
         }
-        place(i, [flow.padding + left, flow.padding + top]);
+        place(i, [start + left, above + top]);
         left += size[0] + flow.gap[0];
         line_height = line_height.max(size[1]);
     }
-    top + line_height + 2.0 * flow.padding
+    above + top + line_height + below
 }
 
 /// Breaks lines at the current container width and writes the resulting row targets.

@@ -5,11 +5,13 @@ use crate::session::{Backend, Command, Connection, Session, Sizing, Slot};
 use crate::stage::{Mode, Stage};
 use crate::theme;
 use eframe::egui::{
-    self, Align2, Color32, ComboBox, DragValue, FontId, Frame, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, pos2,
+    self, Align2, Color32, ComboBox, DragValue, FontId, Frame, Popup, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, pos2,
     vec2,
 };
 use layout_engine::constraint::{Axis, NodeId, Strength};
 use layout_engine::document::*;
+use layout_engine::variables::{Property, Value, Variable, VariableId};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
@@ -17,13 +19,15 @@ pub fn heading(ui: &mut Ui, text: &str) {
 }
 
 /// Width of the cards that edit the selection.
-pub const CARD: f32 = 270.0;
+pub const CARD: f32 = 300.0;
 
 /// Cards and controls that float above the canvas.
 pub struct Overlay {
     pub tab: TreeTab,
     /// The element that is being renamed in the outliner, and its new name.
     pub renaming: Option<(NodeId, String)>,
+    /// The variable that is being renamed, and its new name.
+    pub naming: Option<(VariableId, String)>,
     /// The open card stays where it appeared while its element is being edited.
     pub placed: Option<((Mode, Vec<NodeId>), Pos2, Align2)>,
 }
@@ -95,11 +99,18 @@ impl Overlay {
     pub fn outliner(&mut self, ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, TreeTab::Elements, "Elements");
+            ui.selectable_value(&mut self.tab, TreeTab::Variables, "Variables");
             ui.selectable_value(&mut self.tab, TreeTab::Accessibility, "Accessibility");
         });
         ui.separator();
         match self.tab {
             TreeTab::Elements => elements(ui, session, &mut self.renaming, commands),
+            TreeTab::Variables => {
+                let height = ui.available_height();
+                ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                    variables(ui, session, &mut self.naming, commands);
+                });
+            }
             TreeTab::Accessibility => {
                 let height = (ui.available_height() - 180.0).max(60.0);
                 ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
@@ -273,6 +284,7 @@ pub fn flatten(document: &Document, ids: &[NodeId], depth: usize, rows: &mut Vec
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeTab {
     Elements,
+    Variables,
     Accessibility,
 }
 
@@ -377,8 +389,9 @@ pub fn element(ui: &mut Ui, session: &Session, mode: Mode, commands: &mut Vec<Co
     let resolved = [right - left, bottom - top];
     match mode {
         Mode::Design => {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            controls::title(ui, "Size");
+            let mut properties = Properties { id, variables: &session.document.variables, commands };
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.spacing_mut().interact_size.y = controls::HEIGHT;
             for axis in Axis::BOTH {
                 let (options, current) = (session.sizings(id, axis), session.sizing(original, axis));
                 if let Some(sizing) = controls::sizing(ui, axis, &options, current, resolved[axis as usize]) {
@@ -386,30 +399,35 @@ pub fn element(ui: &mut Ui, session: &Session, mode: Mode, commands: &mut Vec<Co
                 }
             }
             if session.is_free(original) {
-                ui.add_space(8.0);
-                controls::title(ui, "Position");
-                for axis in Axis::BOTH {
-                    if let Some(hold) = controls::hold(ui, axis, original.hold[axis as usize]) {
-                        session.set_hold(&mut element, id, axis, hold);
+                controls::row(ui, "Position", |ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    for axis in Axis::BOTH {
+                        if let Some(hold) = controls::hold(ui, axis, width, original.hold[axis as usize]) {
+                            session.set_hold(&mut element, id, axis, hold);
+                        }
                     }
-                }
+                });
             }
             if original.text.is_none() {
-                ui.add_space(8.0);
-                controls::title(ui, "Children");
+                ui.add_space(4.0);
+                let hint = "Hide what sticks out beyond the edges";
+                controls::title_with_switch(ui, "Children", "Clip", hint, &mut element.style.clip);
                 layout(ui, &mut element, resolved);
-                controls::switch(ui, "Clip what sticks out", "Hide children beyond the edges", &mut element.style.clip);
+                properties.spacing(ui, &mut element);
             }
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             controls::title(ui, "Style");
-            if let Some(text) = &mut element.text {
-                controls::row(ui, "Text", |ui| {
-                    color(ui, controls::control_width(ui), "Text", &mut text.color, theme::INK);
+            if element.text.is_some() {
+                properties.color(ui, "Text", &[Property::Text], &mut element, |ui, element, is_linked| {
+                    let text = element.text.as_mut().expect("just checked");
+                    if !is_linked {
+                        color(ui, controls::control_width(ui), "Text", &mut text.color, theme::INK);
+                    }
                     let field = DragValue::new(&mut text.size).range(8.0..=72.0).speed(0.25).max_decimals(0);
                     ui.add_sized(vec2(controls::VALUE, controls::HEIGHT), field).on_hover_text("Text size");
                 });
             }
-            appearance(ui, &mut element.style);
+            properties.appearance(ui, &mut element);
         }
         Mode::Extras => {
             // Sections are open if the element uses them.
@@ -511,11 +529,11 @@ pub fn layout(ui: &mut Ui, element: &mut Element, resolved: [f64; 2]) {
         _ => (Justify::Start, Align::Stretch),
     };
     let options = [
-        (Layout::Free, "Free", "Anywhere you put them"),
-        (Layout::Row { gap, justify, align }, "Row", "Next to each other"),
-        (Layout::Column { gap, justify, align }, "Column", "Below each other"),
-        (Layout::Wrap { gap }, "Wrap", "Next to each other, continuing on the next line"),
-        (Layout::Grid { columns: vec![Track::Fr(1.0); 2], rows: vec![], gap }, "Grid", "In equal columns"),
+        (Layout::Free, "Free: anywhere you put them"),
+        (Layout::Row { gap, justify, align }, "Row: next to each other"),
+        (Layout::Column { gap, justify, align }, "Column: below each other"),
+        (Layout::Wrap { gap }, "Wrap: next to each other, continuing on the next line"),
+        (Layout::Grid { columns: vec![Track::Fr(1.0); 2], rows: vec![], gap }, "Grid: in equal columns"),
     ];
     let was_wrap = matches!(element.layout, Layout::Wrap { .. });
     if let Some(index) = controls::layouts(ui, &options, &element.layout) {
@@ -552,39 +570,236 @@ pub fn material(ui: &mut Ui, material: &mut Material) {
     }
 }
 
-pub fn appearance(ui: &mut Ui, style: &mut Style) {
-    controls::row(ui, "Fill", |ui| {
-        let [r, g, b] = [0, 1, 2].map(|channel| (style.fill[channel] * 255.0).round() as u8);
-        color(ui, controls::control_width(ui), "Fill", &mut style.fill, Color32::from_rgb(r, g, b));
-        controls::percent(ui, &mut style.fill[3], "Opacity. 0% removes the fill");
-    });
-    let is_see_through = style.fill[3] < 1.0;
-    let blur = ui.add_enabled_ui(is_see_through, |ui| {
-        controls::row(ui, "Blur", |ui| {
-            controls::slider(ui, controls::control_width(ui), "Backdrop blur", &mut style.blur, 40.0);
-            controls::amount(ui, &mut style.blur, 100.0, "Blurs what is behind this element");
+/// Rows of the selected element that can take their value from a variable.
+pub struct Properties<'a> {
+    pub id: NodeId,
+    pub variables: &'a BTreeMap<VariableId, Variable>,
+    pub commands: &'a mut Vec<Command>,
+}
+
+impl Properties<'_> {
+    /// A label and what follows it. `add` shows the control, unless the property is linked, and then the
+    /// value. A linked property shows its variable instead, at the given width. Several properties have to
+    /// have the same value and link, and change together.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        properties: &[Property],
+        width: f32,
+        element: &mut Element,
+        add: impl FnOnce(&mut Ui, &mut Element, bool),
+    ) {
+        let linked = element.links.get(&properties[0]).copied();
+        let opener = controls::linkable_label(ui, name, linked.map(|id| &self.variables[&id]), width);
+        add(ui, element, linked.is_some());
+        let current = element.property(properties[0]).expect("only existing properties have a row");
+        let kind = std::mem::discriminant::<Value>;
+        Popup::menu(&opener).show(|ui| {
+            for (id, variable) in self.variables.iter().filter(|(_, variable)| kind(&variable.value) == kind(&current)) {
+                if controls::variable_option(ui, variable, linked == Some(*id)) {
+                    for property in properties {
+                        element.set_property(*property, variable.value);
+                        element.links.insert(*property, *id);
+                    }
+                    if properties[0] == Property::Border && element.style.border_width == 0.0 {
+                        element.style.border_width = 1.0;
+                    }
+                }
+            }
+            if linked.is_some() {
+                if ui.button("Detach").on_hover_text("Keep the value, but no longer follow the variable").clicked() {
+                    element.links.retain(|property, _| !properties.contains(property));
+                }
+            } else if ui.button("New from this value").clicked() {
+                self.commands.push(Command::ExtractVariable(self.id, properties.to_vec()));
+            }
         });
-    });
-    if !is_see_through {
-        blur.response.on_hover_text("Lower the opacity of the fill to see what is behind it");
     }
-    controls::row(ui, "Border", |ui| {
-        // Without a width there is nothing to see, whatever the color.
-        let mut shown = if style.border_width > 0.0 { style.border } else { [0.0; 4] };
-        let was_visible = shown[3] > 0.0;
-        color(ui, controls::control_width(ui), "Border", &mut shown, theme::INK);
-        if shown[3] > 0.0 {
-            style.border = shown;
-            style.border_width = if was_visible { style.border_width } else { 1.0 };
-            controls::amount(ui, &mut style.border_width, 40.0, "Width. 0 removes the border");
-        } else if was_visible {
-            style.border = shown;
+
+    pub fn color(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        properties: &[Property],
+        element: &mut Element,
+        add: impl FnOnce(&mut Ui, &mut Element, bool),
+    ) {
+        ui.horizontal(|ui| {
+            // Behind the label.
+            let width = controls::control_width(ui) - controls::LABEL - ui.spacing().item_spacing.x;
+            self.show(ui, name, properties, width, element, add);
+        });
+    }
+
+    pub fn distance(&mut self, ui: &mut Ui, name: &str, properties: &[Property], width: f32, hint: &str, element: &mut Element) {
+        self.show(ui, name, properties, width, element, |ui, element, is_linked| {
+            let Some(Value::Distance(old)) = element.property(properties[0]) else { panic!("{name} is not a distance") };
+            let mut new = old as f32;
+            if !is_linked {
+                controls::amount(ui, width, &mut new, 2000.0, hint);
+            }
+            if new != old as f32 {
+                properties.iter().for_each(|property| element.set_property(*property, Value::Distance(new as f64)));
+            }
+        });
+    }
+
+    /// Gap and padding. The sides of the padding share a field until they are told apart.
+    pub fn spacing(&mut self, ui: &mut Ui, element: &mut Element) {
+        let id = ui.id().with(("sides", self.id));
+        let link = |property: &Property| element.links.get(property);
+        let is_even = element.padding == [element.padding[0]; 4]
+            && Property::PADDING.iter().all(|property| link(property) == link(&Property::PADDING[0]));
+        let mut is_split = !is_even || ui.data(|data| data.get_temp(id).unwrap_or(false));
+        let width = controls::half_width(ui);
+        ui.horizontal(|ui| {
+            if element.layout.gap().is_some() {
+                self.distance(ui, "Gap", &[Property::Gap], width, "Space between the children", element);
+            }
+            let hint = "Space between the edges and the children";
+            let narrow = width - controls::SIDES;
+            if is_split {
+                controls::label(ui, "Padding");
+                ui.add_space(narrow);
+            } else {
+                self.distance(ui, "Padding", &Property::PADDING, narrow, hint, element);
+                // The button belongs to the field.
+                ui.add_space(-ui.spacing().item_spacing.x);
+            }
+            if controls::sides(ui, is_split) {
+                is_split = !is_split;
+                if !is_split {
+                    element.padding = [element.padding[0]; 4];
+                    let link = element.links.get(&Property::PADDING[0]).copied();
+                    element.links.retain(|property, _| !Property::PADDING.contains(property));
+                    element.links.extend(link.into_iter().flat_map(|link| Property::PADDING.map(|side| (side, link))));
+                }
+            }
+        });
+        // Remembered, so that the fields stay while their values happen to be the same.
+        ui.data_mut(|data| data.insert_temp(id, is_split));
+        if is_split {
+            for sides in [[("Left", 0), ("Right", 2)], [("Top", 1), ("Bottom", 3)]] {
+                ui.horizontal(|ui| {
+                    for (name, side) in sides {
+                        let hint = format!("Space between the {} edge and the children", name.to_lowercase());
+                        self.distance(ui, name, &[Property::Padding(side)], width, &hint, element);
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn appearance(&mut self, ui: &mut Ui, element: &mut Element) {
+        self.color(ui, "Fill", &[Property::Fill], element, |ui, element, is_linked| {
+            let fill = &mut element.style.fill;
+            if !is_linked {
+                let [r, g, b] = [0, 1, 2].map(|channel| (fill[channel] * 255.0).round() as u8);
+                color(ui, controls::control_width(ui), "Fill", fill, Color32::from_rgb(r, g, b));
+            }
+            controls::percent(ui, &mut fill[3], "Opacity. 0% removes the fill");
+        });
+        self.color(ui, "Border", &[Property::Border], element, |ui, element, is_linked| {
+            let style = &mut element.style;
+            // Without a width there is nothing to see, whatever the color.
+            let mut shown = if style.border_width > 0.0 { style.border } else { [0.0; 4] };
+            let was_visible = shown[3] > 0.0;
+            if !is_linked {
+                color(ui, controls::control_width(ui), "Border", &mut shown, theme::INK);
+            }
+            if shown[3] > 0.0 {
+                style.border = shown;
+                style.border_width = if was_visible { style.border_width } else { 1.0 };
+            } else if was_visible {
+                style.border = shown;
+            }
+            if shown[3] > 0.0 || is_linked {
+                controls::amount(ui, controls::VALUE, &mut style.border_width, 40.0, "Width. 0 removes the border");
+            }
+        });
+        let width = controls::half_width(ui);
+        ui.horizontal(|ui| {
+            self.distance(ui, "Corners", &[Property::Radius], width, "Radius of the corners", element);
+            let style = &mut element.style;
+            let is_see_through = style.fill[3] < 1.0;
+            let blur = ui.add_enabled_ui(is_see_through, |ui| {
+                controls::row(ui, "Blur", |ui| {
+                    controls::amount(ui, width, &mut style.blur, 100.0, "Blurs what is behind this element");
+                });
+            });
+            if !is_see_through {
+                blur.response.on_hover_text("Lower the opacity of the fill to see what is behind it");
+            }
+        });
+        controls::row(ui, "Shadow", |ui| {
+            controls::amount(ui, width, &mut element.style.shadow, 100.0, "Softness of the shadow");
+        });
+    }
+}
+
+/// All variables of the document, colours first.
+pub fn variables(ui: &mut Ui, session: &Session, naming: &mut Option<(VariableId, String)>, commands: &mut Vec<Command>) {
+    let is_color = |variable: &Variable| matches!(variable.value, Value::Color(_));
+    for (title, colors, initial) in [
+        ("Colors", true, Value::Color(theme::ACCENT.to_normalized_gamma_f32())),
+        ("Distances", false, Value::Distance(16.0)),
+    ] {
+        controls::title(ui, title);
+        for (id, variable) in session.document.variables.iter().filter(|(_, variable)| is_color(variable) == colors) {
+            ui.push_id(id, |ui| variable_line(ui, session, *id, variable, naming, commands));
+        }
+        if ui.button("+ Add").clicked() {
+            commands.push(Command::AddVariable(initial));
+        }
+        ui.add_space(8.0);
+    }
+}
+
+pub fn variable_line(
+    ui: &mut Ui,
+    session: &Session,
+    id: VariableId,
+    variable: &Variable,
+    naming: &mut Option<(VariableId, String)>,
+    commands: &mut Vec<Command>,
+) {
+    let mut edited = variable.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // The name changes when the field is left, so that it is a single edit.
+        let mut name = match naming {
+            Some((named, name)) if *named == id => name.clone(),
+            _ => variable.name.clone(),
+        };
+        let field = egui::TextEdit::singleline(&mut name).frame(Frame::new()).vertical_align(egui::Align::Center);
+        let response = ui.add_sized(vec2(ui.available_width() - 84.0 - 20.0 - 12.0, controls::HEIGHT), field);
+        if response.has_focus() {
+            *naming = Some((id, name));
+        } else if response.lost_focus() {
+            *naming = None;
+            if !name.trim().is_empty() {
+                edited.name = name.trim().into();
+            }
+        }
+        match &mut edited.value {
+            Value::Color(value) => color(ui, 84.0, &variable.name, value, theme::INK),
+            Value::Distance(value) => {
+                let field = DragValue::new(value).range(0.0..=2000.0).speed(0.25).max_decimals(1).update_while_editing(false);
+                let field = field.custom_formatter(|value, _| ((value * 10.0).round() / 10.0).to_string());
+                ui.add_sized(vec2(84.0, controls::HEIGHT), field);
+            }
+        }
+        // An element may use it several times.
+        let count = session.document.uses(id).into_iter().map(|(node, _)| node).collect::<BTreeSet<_>>().len();
+        let hint = format!("Delete. Uses: {count}. They keep the value");
+        if ui.add_sized(vec2(20.0, controls::HEIGHT), egui::Button::new("×").frame(false)).on_hover_text(hint).clicked() {
+            commands.push(Command::RemoveVariable(id));
         }
     });
-    controls::row(ui, "Shadow", |ui| {
-        controls::slider(ui, controls::control_width(ui), "Shadow", &mut style.shadow, 60.0);
-        controls::amount(ui, &mut style.shadow, 100.0, "Softness of the shadow");
-    });
+    if edited != *variable {
+        commands.push(Command::SetVariable(id, edited));
+    }
 }
 
 pub fn color(ui: &mut Ui, width: f32, name: &str, value: &mut [f32; 4], initial: Color32) {

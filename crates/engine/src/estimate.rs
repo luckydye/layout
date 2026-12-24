@@ -142,7 +142,8 @@ impl Estimate<'_> {
         let sizes: Vec<f64> = element.children.iter().map(|child| self.measure(*child, axis)).collect();
         let with_gaps = |sizes: &[f64], gap: f64| sizes.iter().sum::<f64>() + gap * (sizes.len() - 1) as f64;
         let widest = || sizes.iter().copied().fold(0.0, f64::max);
-        let padding = 2.0 * element.padding;
+        let [before, after] = element.paddings(axis);
+        let padding = before + after;
         let content = match &element.layout {
             _ if element.text.is_some() && axis == Axis::X => {
                 let block = &self.lowered.blocks[&id];
@@ -165,12 +166,12 @@ impl Estimate<'_> {
                     let child = self.document.element(*child);
                     size + match child.hold[axis as usize] {
                         Hold::Position => child.position[axis as usize],
-                        Hold::Start(distance) | Hold::End(distance) => element.padding + distance,
-                        Hold::Center(distance) => element.padding + 2.0 * distance.abs(),
-                        Hold::Stretch([start, end]) => element.padding + start + end,
+                        Hold::Start(distance) | Hold::End(distance) => before + distance,
+                        Hold::Center(distance) => before + 2.0 * distance.abs(),
+                        Hold::Stretch([start, end]) => before + start + end,
                     }
                 });
-                ends.fold(0.0, f64::max) + element.padding
+                ends.fold(0.0, f64::max) + after
             }
         };
         let extent = element.size[axis as usize];
@@ -221,6 +222,7 @@ impl Estimate<'_> {
             return;
         }
         let children: Vec<&Element> = element.children.iter().map(|child| document.element(*child)).collect();
+        let [before, after] = element.paddings(axis);
         if element.layout == Layout::Free {
             let mut order: Vec<usize> = (0..children.len()).collect();
             // Loose children may follow the others.
@@ -228,7 +230,7 @@ impl Estimate<'_> {
             for i in order {
                 let child = element.children[i];
                 let size = self.natural[self.node(child)][axis as usize];
-                let (low, high) = (span[0] + element.padding, span[0] + span[1] - element.padding);
+                let (low, high) = (span[0] + before, span[0] + span[1] - after);
                 let span = match children[i].hold[axis as usize] {
                     Hold::Position => [span[0] + children[i].position[axis as usize], size],
                     Hold::Start(distance) => [low + distance, size],
@@ -242,7 +244,7 @@ impl Estimate<'_> {
             return;
         }
 
-        let (start, size) = (span[0] + element.padding, span[1] - 2.0 * element.padding);
+        let (start, size) = (span[0] + before, span[1] - before - after);
         let natural = |child: &NodeId| [0.0, self.natural[self.node(*child)][axis as usize]];
         let mut sizes: Vec<f64> =
             element.children.iter().map(|child| self.follow_rules(*child, axis, natural(child))[1]).collect();
@@ -298,7 +300,7 @@ impl Estimate<'_> {
             }
             Layout::Wrap { .. } => {
                 let places = self.flow(id).0;
-                places.iter().zip(sizes).map(|(place, size)| [place[axis as usize] - element.padding, size]).collect()
+                places.iter().zip(sizes).map(|(place, size)| [place[axis as usize] - before, size]).collect()
             }
             Layout::Grid { gap, .. } => {
                 let (tracks, mut sizes, spans) = self.tracks(element, axis);

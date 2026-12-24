@@ -406,7 +406,7 @@ pub fn shift(index: u32, first: u32) -> u32 {
     if index == NONE { NONE } else { index + first }
 }
 
-pub const FLOW_WORDS: usize = 7;
+pub const FLOW_WORDS: usize = 10;
 pub const FLOW_ITEM_WORDS: usize = 5;
 
 /// The words of all flows and of all their items, numbered for `ranges`.
@@ -417,7 +417,8 @@ pub fn flow_words(problem: &Problem, ranges: &[Range<usize>; KINDS]) -> (Vec<u32
     let flows = problem.flows.iter().flat_map(|flow| {
         let [gap_x, gap_y] = flow.gap.map(bits);
         let items = [flow.items.start as u32 + item, flow.items.end as u32 + item];
-        [flow.node + node, bits(flow.padding), gap_x, gap_y, items[0], items[1], flow.height_row + row]
+        let [left, top, right, bottom] = flow.padding.map(bits);
+        [flow.node + node, left, top, right, bottom, gap_x, gap_y, items[0], items[1], flow.height_row + row]
     });
     let items = problem.flow_items.iter().flat_map(|item| {
         let [width, height] = item.size.map(bits);

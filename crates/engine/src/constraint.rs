@@ -69,7 +69,7 @@ pub enum Rule {
     /// The gap between `a` and `b` equals the gap between `b` and `c`.
     EqualGap { a: NodeId, b: NodeId, c: NodeId, axis: Axis },
     /// The span from `first` to `last` is centred in `container`.
-    Center { first: NodeId, last: NodeId, container: NodeId, axis: Axis },
+    Center { first: NodeId, last: NodeId, container: NodeId, axis: Axis, offset: f64 },
     /// `a` and `b` do not overlap, along whichever axis needs the least movement.
     Separate { a: NodeId, b: NodeId, gap: f64 },
 }

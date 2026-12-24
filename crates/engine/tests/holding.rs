@@ -17,20 +17,20 @@ pub fn holds() -> Vec<Hold> {
 }
 
 /// Start and end inside a container of this size.
-pub fn expected(hold: Hold, size: f64, padding: f64) -> [f64; 2] {
+pub fn expected(hold: Hold, size: f64, [before, after]: [f64; 2]) -> [f64; 2] {
     match hold {
         Hold::Position => unreachable!("not tested here"),
-        Hold::Start(d) => [padding + d, padding + d + SIZE],
-        Hold::Center(d) => [(size - SIZE) / 2.0 + d, (size + SIZE) / 2.0 + d],
-        Hold::End(d) => [size - padding - d - SIZE, size - padding - d],
-        Hold::Stretch([start, end]) => [padding + start, size - padding - end],
+        Hold::Start(d) => [before + d, before + d + SIZE],
+        Hold::Center(d) => [(before + size - after - SIZE) / 2.0 + d, (before + size - after + SIZE) / 2.0 + d],
+        Hold::End(d) => [size - after - d - SIZE, size - after - d],
+        Hold::Stretch([start, end]) => [before + start, size - after - end],
     }
 }
 
 #[test]
 fn held_children_follow_the_padding() {
     for size in [[200.0, 150.0], [731.0, 420.0]] {
-        for padding in [0.0, 18.0] {
+        for padding in [[0.0; 4], [18.0; 4], [4.0, 30.0, 18.0, 0.0]] {
             let mut document = Document::default();
             let view = Element { size: size.map(Extent::px), padding, ..Element::new("View") };
             let view = document.add(None, view);
@@ -53,9 +53,9 @@ fn held_children_follow_the_padding() {
                         for axis in 0..2 {
                             let edge = problem.index[id] * 4 + axis;
                             let got = [geometry[edge], geometry[edge + 2]];
-                            let wanted = expected(hold[axis], size[axis], padding);
+                            let wanted = expected(hold[axis], size[axis], [padding[axis], padding[axis + 2]]);
                             let is_close = got.iter().zip(wanted).all(|(got, wanted)| (got - wanted).abs() < tolerance);
-                            assert!(is_close, "{hold:?} in {size:?} with padding {padding}: got {got:?}, wanted {wanted:?}");
+                            assert!(is_close, "{hold:?} in {size:?} with padding {padding:?}: got {got:?}, wanted {wanted:?}");
                         }
                     }
                 }
@@ -69,12 +69,12 @@ fn held_children_follow_the_padding() {
 fn containers_fit_held_children() {
     for hold in [Hold::Start(0.0), Hold::Center(0.0), Hold::End(0.0)] {
         let mut document = Document::default();
-        let view = document.add(None, Element { padding: 18.0, ..Element::new("View") });
+        let view = document.add(None, Element { padding: [4.0, 30.0, 18.0, 0.0], ..Element::new("View") });
         document.add(Some(view), Element { hold: [hold; 2], size: [Extent::px(SIZE); 2], ..Element::new("Child") });
         let problem = lower(&document, &FixedWidthShaper).problem;
         let solution = solve(&problem, &Plan::new(&problem), &mut State::new(&problem), Settings::REST);
         let edges: Vec<f64> = solution.x.iter().map(|edge| (edge * 10.0).round() / 10.0).collect();
         let node = problem.index[&view] * 4;
-        assert_eq!([edges[node + 2] - edges[node], edges[node + 3] - edges[node + 1]], [SIZE + 36.0; 2], "{hold:?}");
+        assert_eq!([edges[node + 2] - edges[node], edges[node + 3] - edges[node + 1]], [SIZE + 22.0, SIZE + 30.0], "{hold:?}");
     }
 }

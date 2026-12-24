@@ -2,39 +2,141 @@
 
 use crate::session::Sizing;
 use crate::theme;
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Painter, Popup, PopupCloseBehavior, Rect, RichText, Sense, Shadow, Stroke,
+    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Painter, Popup, PopupCloseBehavior, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke,
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use layout_engine::constraint::Axis;
 use layout_engine::document::{Align, Extent, Hold, Justify, Layout};
+use layout_engine::variables::{Value, Variable};
 
 /// The size at the right end of a range. Beyond it there is no limit.
 pub const LARGEST: f64 = 2000.0;
 pub const UNLIMITED: f64 = 1e5;
 pub const MOST_COLUMNS: usize = 12;
 
+/// Width of the button that tells the sides of the padding apart.
+pub const SIDES: f32 = 22.0;
 /// Every row is a label, a control and a value, in the same columns.
-pub const LABEL: f32 = 50.0;
+pub const LABEL: f32 = 64.0;
 pub const VALUE: f32 = 54.0;
-pub const HEIGHT: f32 = 28.0;
+pub const HEIGHT: f32 = 24.0;
 
 pub fn title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(13.0).color(theme::INK));
 }
 
-pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+/// The label of a row whose value can come from a variable. The mark behind it is filled if it does,
+/// and then the name of the variable takes the place of the control. Returns what opens the list of
+/// variables.
+pub fn linkable_label(ui: &mut Ui, label: &str, linked: Option<&Variable>, width: f32) -> Response {
+    let rect = self::label(ui, label);
+    let area = Rect::from_center_size(rect.right_center() - vec2(5.0, 0.0), vec2(16.0, HEIGHT));
+    let mark = ui.interact(area, ui.id().with(("variable", label)), Sense::click());
+    let name = format!("Variable for {}", label.to_lowercase());
+    mark.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, linked.is_some(), &name));
+    let color = match linked {
+        Some(_) => theme::ACCENT,
+        None if mark.hovered() || mark.has_focus() => theme::INK,
+        None => theme::DISABLED,
+    };
+    draw_mark(ui.painter(), area.center(), color, linked.is_some());
+    let Some(variable) = linked else { return mark.on_hover_text("Use a variable") };
+    let (rect, chip) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+    let fill = if chip.hovered() { theme::HOVER } else { ui.style().visuals.selection.bg_fill };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    draw_variable(ui, rect.shrink2(vec2(7.0, 0.0)), variable, theme::ACCENT);
+    mark.union(chip).on_hover_text(format!("Follows {}. Click to change it", variable.name))
+}
+
+/// A diamond.
+pub fn draw_mark(painter: &Painter, centre: Pos2, color: Color32, is_filled: bool) {
+    let points = [vec2(0.0, -4.0), vec2(4.0, 0.0), vec2(0.0, 4.0), vec2(-4.0, 0.0)].map(|corner| centre + corner);
+    let fill = if is_filled { color } else { Color32::TRANSPARENT };
+    painter.add(Shape::convex_polygon(points.to_vec(), fill, Stroke::new(1.2, color)));
+}
+
+/// The name of a variable, with a sample if it is a colour.
+pub fn draw_variable(ui: &Ui, rect: Rect, variable: &Variable, ink: Color32) {
+    let painter = ui.painter();
+    let mut start = rect.left_center();
+    if let Value::Color(color) = variable.value {
+        let centre = start + vec2(6.0, 0.0);
+        painter.circle(centre, 5.5, Color32::WHITE.blend(to_color32(color)), Stroke::new(1.0, theme::LINE));
+        start.x += 18.0;
+    }
+    let mut job = LayoutJob::simple_singleline(variable.name.clone(), FontId::proportional(12.0), ink);
+    job.wrap = TextWrapping::truncate_at_width(rect.right() - start.x);
+    let galley = painter.layout_job(job);
+    painter.galley(start - vec2(0.0, galley.size().y / 2.0), galley, ink);
+}
+
+pub fn to_color32(color: [f32; 4]) -> Color32 {
+    let [r, g, b, a] = color.map(|channel| (channel * 255.0).round() as u8);
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// One line of a list of variables.
+pub fn variable_option(ui: &mut Ui, variable: &Variable, is_active: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(170.0, HEIGHT), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, is_active, &variable.name));
+    if is_active || response.hovered() || response.has_focus() {
+        let fill = if is_active { ui.style().visuals.selection.bg_fill } else { theme::HOVER };
+        ui.painter().rect_filled(rect, 6.0, fill);
+    }
+    let ink = if is_active { theme::ACCENT } else { theme::INK };
+    let inner = rect.shrink2(vec2(8.0, 0.0));
+    draw_variable(ui, inner.with_max_x(inner.right() - 30.0), variable, ink);
+    if let Value::Distance(distance) = variable.value {
+        let text = format!("{}", (distance * 10.0).round() / 10.0);
+        ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, text, FontId::proportional(12.0), theme::MUTED);
+    }
+    response.clicked()
+}
+
+pub fn label(ui: &mut Ui, label: &str) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(LABEL, HEIGHT), Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(12.0), theme::MUTED);
+    rect
+}
+
+pub fn row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(LABEL, HEIGHT), Sense::hover());
-        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(12.0), theme::MUTED);
+        label(ui, name);
         add(ui);
     });
+}
+
+/// Tells the sides of the padding apart. Returns whether it was clicked.
+pub fn sides(ui: &mut Ui, is_split: bool) -> bool {
+    let (area, response) = ui.allocate_exact_size(vec2(SIDES, HEIGHT), Sense::click());
+    let rect = area.with_min_x(area.left() + 2.0);
+    let name = "Different padding on each side";
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, is_split, name));
+    if is_split || response.hovered() || response.has_focus() {
+        let fill = if is_split { ui.style().visuals.selection.bg_fill } else { theme::HOVER };
+        ui.painter().rect_filled(rect, 6.0, fill);
+    }
+    let ink = if is_split { theme::ACCENT } else { theme::MUTED };
+    // The four sides of a box, without its corners.
+    for side in [vec2(-1.0, 0.0), vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+        let along = side.rot90() * 3.0;
+        let middle = rect.center() + side * 5.5;
+        ui.painter().line_segment([middle - along, middle + along], Stroke::new(1.5, ink));
+    }
+    response.on_hover_text(if is_split { "Use the left padding on every side" } else { name }).clicked()
 }
 
 /// Space for the control of a row that has a value behind it.
 pub fn control_width(ui: &Ui) -> f32 {
     ui.available_width() - VALUE - ui.spacing().item_spacing.x
+}
+
+/// Width of the values when a row holds two of them, each with a label.
+pub fn half_width(ui: &Ui) -> f32 {
+    (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 2.0 - LABEL
 }
 
 /// A value that cannot be changed here.
@@ -137,9 +239,8 @@ pub fn sizing(ui: &mut Ui, axis: Axis, options: &[Sizing], current: Option<Sizin
     picked
 }
 
-/// Which side of its container an element sticks to, and how far from the padding there. Returns a
-/// new choice.
-pub fn hold(ui: &mut Ui, axis: Axis, current: Hold) -> Option<Hold> {
+/// Which side of its container an element sticks to. Returns a new choice.
+pub fn hold(ui: &mut Ui, axis: Axis, width: f32, current: Hold) -> Option<Hold> {
     let is_across = axis == Axis::X;
     let choices = [
         (Hold::Position, "Free", "Stays where you put it"),
@@ -156,30 +257,11 @@ pub fn hold(ui: &mut Ui, axis: Axis, current: Hold) -> Option<Hold> {
         is_active: kind(&choices[i].0) == kind(&current),
         is_enabled: true,
     });
-    let mut picked = None;
-    row(ui, if is_across { "Across" } else { "Down" }, |ui| {
-        let size = vec2(control_width(ui), HEIGHT);
-        let id = if is_across { "hold across" } else { "hold down" };
-        let index = segmented(ui, id, size, &segments, |painter, i, cell, ink| {
-            draw_hold(painter, Rect::from_center_size(cell.center(), Vec2::splat(14.0)), ink, axis, choices[i].0);
-        });
-        picked = index.map(|index| choices[index].0);
-        let mut changed = current;
-        match changed.distances_mut() {
-            [] => readout(ui, "–"),
-            [start, end] if start != end => readout(ui, &format!("{start:.0} · {end:.0}")),
-            distances => {
-                let mut value = distances[0];
-                let field = DragValue::new(&mut value).max_decimals(0).update_while_editing(false);
-                let hint = if matches!(current, Hold::Center(_)) { "Distance from the middle" } else { "Distance from the padding" };
-                if ui.add_sized(vec2(VALUE, HEIGHT), field).on_hover_text(hint).changed() {
-                    distances.fill(value.round());
-                    picked = Some(changed);
-                }
-            }
-        }
+    let id = if is_across { "hold across" } else { "hold down" };
+    let index = segmented(ui, id, vec2(width, HEIGHT), &segments, |painter, i, cell, ink| {
+        draw_hold(painter, Rect::from_center_size(cell.center(), Vec2::splat(12.0)), ink, axis, choices[i].0);
     });
-    picked
+    index.map(|index| choices[index].0)
 }
 
 /// An element next to the line it holds on to.
@@ -193,7 +275,7 @@ pub fn draw_hold(painter: &Painter, area: Rect, color: Color32, axis: Axis, hold
     match hold {
         Hold::Position => {
             for sign in [-1.0, 1.0] {
-                painter.arrow(area.center(), turn(vec2(7.0 * sign, 0.0)), Stroke::new(1.3, color));
+                painter.arrow(area.center(), turn(vec2(6.0 * sign, 0.0)), Stroke::new(1.3, color));
             }
         }
         Hold::Start(_) => {
@@ -217,22 +299,24 @@ pub fn draw_hold(painter: &Painter, area: Rect, color: Color32, axis: Axis, hold
 }
 
 /// Returns the index of a new layout.
-pub fn layouts(ui: &mut Ui, options: &[(Layout, &str, &str)], current: &Layout) -> Option<usize> {
+pub fn layouts(ui: &mut Ui, options: &[(Layout, &str)], current: &Layout) -> Option<usize> {
     let segments: Vec<Segment> = options
         .iter()
-        .map(|(layout, name, hint)| Segment {
-            name,
+        .map(|(layout, hint)| Segment {
+            name: hint,
             hint,
             is_active: std::mem::discriminant(layout) == std::mem::discriminant(current),
             is_enabled: true,
         })
         .collect();
-    let size = vec2(ui.available_width(), 52.0);
-    segmented(ui, "layout", size, &segments, |painter, i, cell, ink| {
-        let area = Rect::from_center_size(cell.center() - vec2(0.0, 7.0), vec2(26.0, 20.0));
-        draw_layout(painter, area, ink, &options[i].0);
-        painter.text(cell.center_bottom() - vec2(0.0, 3.0), Align2::CENTER_BOTTOM, options[i].1, FontId::proportional(10.5), ink);
-    })
+    let mut picked = None;
+    row(ui, "Layout", |ui| {
+        let size = vec2(ui.available_width(), HEIGHT);
+        picked = segmented(ui, "layout", size, &segments, |painter, i, cell, ink| {
+            draw_layout(painter, Rect::from_center_size(cell.center(), vec2(18.0, 13.0)), ink, &options[i].0);
+        });
+    });
+    picked
 }
 
 /// A wide button that is on or off, with a drawing in front of its name.
@@ -245,27 +329,31 @@ pub fn toggle(ui: &mut Ui, size: Vec2, name: &str, hint: &str, is_on: bool, draw
         (false, false) => (theme::FIELD, theme::MUTED),
     };
     ui.painter().rect_filled(rect, 8.0, fill);
-    draw(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(26.0, 20.0)), ink);
-    ui.painter().text(rect.left_center() + vec2(50.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), ink);
+    draw(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(20.0, 14.0)), ink);
+    ui.painter().text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), ink);
     response.on_hover_text(hint).clicked()
 }
 
-/// A label on the left and a switch on the right.
-pub fn switch(ui: &mut Ui, label: &str, hint: &str, is_on: &mut bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *is_on, label));
-    if response.clicked() {
-        *is_on = !*is_on;
-    }
-    let painter = ui.painter();
-    let ink = if response.hovered() || response.has_focus() { theme::INK } else { theme::MUTED };
-    painter.text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(12.0), ink);
-    let track = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(32.0, 18.0));
-    let along = ui.ctx().animate_bool(response.id, *is_on);
-    painter.rect_filled(track, 9.0, theme::HOVER.lerp_to_gamma(theme::ACCENT, along));
-    let knob = pos2(track.left() + 9.0 + along * 14.0, track.center().y);
-    painter.circle_filled(knob, 7.0, Color32::WHITE);
-    response.on_hover_text(hint);
+/// A title with a switch at the right end of the line.
+pub fn title_with_switch(ui: &mut Ui, text: &str, label: &str, hint: &str, is_on: &mut bool) {
+    ui.horizontal(|ui| {
+        title(ui, text);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        let track = Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(28.0, 16.0));
+        let area = Rect::from_min_max(pos2(track.left() - 34.0, rect.top()), rect.max);
+        let response = ui.interact(area, ui.id().with(label), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *is_on, label));
+        if response.clicked() {
+            *is_on = !*is_on;
+        }
+        let painter = ui.painter();
+        let ink = if response.hovered() || response.has_focus() { theme::INK } else { theme::MUTED };
+        painter.text(track.left_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, label, FontId::proportional(12.0), ink);
+        let along = ui.ctx().animate_bool(response.id, *is_on);
+        painter.rect_filled(track, 8.0, theme::HOVER.lerp_to_gamma(theme::ACCENT, along));
+        painter.circle_filled(pos2(track.left() + 8.0 + along * 12.0, track.center().y), 6.0, Color32::WHITE);
+        response.on_hover_text(hint);
+    });
 }
 
 /// A wide sample of the color that opens a picker, with a checkerboard behind the right end if it is
@@ -313,13 +401,13 @@ pub fn swatch(ui: &mut Ui, width: f32, name: &str, color: Option<Color32>, code:
     is_changed.then_some(picked)
 }
 
-pub fn amount(ui: &mut Ui, value: &mut f32, highest: f32, hint: &str) {
+pub fn amount(ui: &mut Ui, width: f32, value: &mut f32, highest: f32, hint: &str) {
     let field = DragValue::new(value)
         .range(0.0..=highest)
         .speed(0.25)
         .max_decimals(1)
         .custom_formatter(|value, _| ((value * 10.0).round() / 10.0).to_string());
-    ui.add_sized(vec2(VALUE, HEIGHT), field).on_hover_text(hint);
+    ui.add_sized(vec2(width, HEIGHT), field).on_hover_text(hint);
 }
 
 /// A fraction shown as a percentage.
@@ -329,23 +417,6 @@ pub fn percent(ui: &mut Ui, value: &mut f32, hint: &str) {
     if ui.add_sized(vec2(VALUE, HEIGHT), field).on_hover_text(hint).changed() {
         *value = shown / 100.0;
     }
-}
-
-/// A track with one handle.
-pub fn slider(ui: &mut Ui, width: f32, name: &str, value: &mut f32, highest: f32) {
-    let (area, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click_and_drag());
-    let track = area.shrink2(vec2(6.0, 0.0));
-    if let Some(pointer) = response.interact_pointer_pos() {
-        *value = (((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0) * highest).round();
-    }
-    response.widget_info(|| WidgetInfo::slider(true, *value as f64, name));
-    let handle = pos2(track.left() + track.width() * (*value / highest).min(1.0), track.center().y);
-    let line = |to: f32| Rect::from_x_y_ranges(track.left()..=to, track.center().y - 2.0..=track.center().y + 2.0);
-    let painter = ui.painter();
-    painter.rect_filled(line(track.right()), 2.0, theme::LINE);
-    painter.rect_filled(line(handle.x), 2.0, theme::ACCENT.gamma_multiply(0.45));
-    painter.circle(handle, 5.0, Color32::WHITE, Stroke::new(1.5, theme::ACCENT));
-    response.on_hover_cursor(CursorIcon::ResizeHorizontal);
 }
 
 pub fn axis_icon(painter: &Painter, area: Rect, axis: Axis) {
@@ -414,15 +485,15 @@ pub fn draw_children(painter: &Painter, children: [Rect; 3], color: Color32) {
 /// A picture of the container. Clicking places the children there. Directions in which they are
 /// spread or stretched have no place to choose.
 pub fn alignment(ui: &mut Ui, is_row: bool, justify: &mut Justify, align: &mut Align) {
-    ui.horizontal(|ui| {
-        let half = HEIGHT + 12.0;
-        let gap = ui.spacing().item_spacing;
+    row(ui, "Align", |ui| {
+        let half = HEIGHT;
+        let gap = vec2(ui.spacing().item_spacing.x, 4.0);
         let width = (ui.available_width() - gap.x) / 2.0;
         let (pad, response) = ui.allocate_exact_size(vec2(width, half * 2.0 + gap.y), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, "Alignment"));
         let painter = ui.painter();
         painter.rect(pad, 8.0, Color32::WHITE, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
-        let inner = pad.shrink2(vec2(12.0, 11.0));
+        let inner = pad.shrink2(vec2(9.0, 8.0));
 
         let is_fixed = (*justify == Justify::SpaceBetween, *align == Align::Stretch);
         let place = |x: usize, y: usize| {
@@ -454,6 +525,7 @@ pub fn alignment(ui: &mut Ui, is_row: bool, justify: &mut Justify, align: &mut A
             move |painter: &Painter, area: Rect, color| draw_children(painter, arrange(area, is_row, justify, align), color)
         };
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = gap.y;
             let size = vec2(width, half);
             let spread = draw(Justify::SpaceBetween, Align::Center);
             if toggle(ui, size, "Spread", "Distribute the free space between them", is_fixed.0, spread) {

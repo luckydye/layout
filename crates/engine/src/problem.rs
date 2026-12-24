@@ -40,7 +40,8 @@ impl Row {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Flow {
     pub node: u32,
-    pub padding: f64,
+    /// Left, top, right and bottom.
+    pub padding: [f64; 4],
     pub gap: [f64; 2],
     pub items: std::ops::Range<usize>,
     /// Receives the content height including padding.
@@ -120,11 +121,11 @@ impl Problem {
                 let terms = [(b_start, 1.0), (a_end, -1.0), (c_start, -1.0), (b_end, 1.0)];
                 vec![make_row(&terms, 0.0, Relation::Equal, strength)]
             }
-            Rule::Center { first, last, container, axis } => {
+            Rule::Center { first, last, container, axis, offset } => {
                 let ([start, _], [_, end], [low, high]) =
                     (self.edges(first, axis), self.edges(last, axis), self.edges(container, axis));
                 let terms = [(start, 0.5), (end, 0.5), (low, -0.5), (high, -0.5)];
-                vec![make_row(&terms, 0.0, Relation::Equal, strength)]
+                vec![make_row(&terms, offset, Relation::Equal, strength)]
             }
             Rule::Separate { a, b, gap } => Axis::BOTH
                 .iter()

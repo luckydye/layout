@@ -278,7 +278,7 @@ fn break_lines(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let flow = range.start + id.x;
-    let island = control.islands[plan[config.variable_island_at + flows[flow * 7u] * 4u]];
+    let island = control.islands[plan[config.variable_island_at + flows[flow * 10u] * 4u]];
     if island.done == 1u || island.starts_round == 0u {
         return;
     }
@@ -286,14 +286,15 @@ fn break_lines(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 fn place_items(index: u32) {
-    let flow = index * 7u;
+    let flow = index * 10u;
     let base = flows[flow] * 4u;
-    let padding = bitcast<f32>(flows[flow + 1u]);
-    let gap = vec2(bitcast<f32>(flows[flow + 2u]), bitcast<f32>(flows[flow + 3u]));
-    let available = length_of(base + 2u, base) - 2.0 * padding + 0.01;
+    // Left, top, right and bottom.
+    let padding = bitcast<vec4<f32>>(vec4(flows[flow + 1u], flows[flow + 2u], flows[flow + 3u], flows[flow + 4u]));
+    let gap = vec2(bitcast<f32>(flows[flow + 5u]), bitcast<f32>(flows[flow + 6u]));
+    let available = length_of(base + 2u, base) - padding.x - padding.z + 0.01;
     var cursor = vec2(0.0);
     var line_height = 0.0;
-    for (var i = flows[flow + 4u]; i < flows[flow + 5u]; i++) {
+    for (var i = flows[flow + 7u]; i < flows[flow + 8u]; i++) {
         let item = config.items_at + i * 5u;
         let node = flows[item];
         var size = vec2(bitcast<f32>(flows[item + 1u]), bitcast<f32>(flows[item + 2u]));
@@ -305,7 +306,7 @@ fn place_items(index: u32) {
             cursor = vec2(0.0, cursor.y + line_height + gap.y);
             line_height = 0.0;
         }
-        let position = cursor + padding;
+        let position = cursor + padding.xy;
         flow_positions[i] = position;
         let target_row = flows[item + 4u];
         if target_row != NONE {
@@ -315,7 +316,7 @@ fn place_items(index: u32) {
         cursor.x += size.x + gap.x;
         line_height = max(line_height, size.y);
     }
-    row_states[flows[flow + 6u]].flow_goal = cursor.y + line_height + 2.0 * padding;
+    row_states[flows[flow + 9u]].flow_goal = padding.y + cursor.y + line_height + padding.w;
 }
 
 var<workgroup> lane_errors: array<vec2<f32>, 64>;

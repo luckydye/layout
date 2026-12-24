@@ -11,6 +11,7 @@ use layout_engine::plan::Plan;
 use layout_engine::problem::NONE;
 use layout_engine::render_graph::{paint_order, render_graph};
 use layout_engine::scenes::{SAND, scenes};
+use layout_engine::variables::{Property, Value, Variable, VariableId};
 use layout_gpu::renderer::{Camera, Picture, RenderPipelines, Scene};
 use layout_gpu::solver::{GpuSolver, Pipelines, Report};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -73,7 +74,8 @@ pub struct Landing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spacing {
     Gap,
-    Padding,
+    /// Of one side: left, top, right or bottom.
+    Padding(usize),
 }
 
 /// Empty space inside a container that can be dragged to change it.
@@ -99,6 +101,11 @@ pub enum Command {
     Connect(Connection),
     SetConstraint(usize, Constraint),
     RemoveConstraint(usize),
+    AddVariable(Value),
+    /// Makes a variable from the value of a property, and links the property to it.
+    ExtractVariable(NodeId, Vec<Property>),
+    SetVariable(VariableId, Variable),
+    RemoveVariable(VariableId),
     SetBackend(Backend),
     SetAnimated(bool),
     Undo,
@@ -209,7 +216,9 @@ impl Session {
             let is_new_scene = matches!(command, Command::LoadScene(_));
             self.apply(command);
             let edited = self.document.changed_roots(&before);
-            let is_same = self.document.roots == before.roots && self.document.constraints == before.constraints;
+            let is_same = self.document.roots == before.roots
+                && self.document.constraints == before.constraints
+                && self.document.variables == before.variables;
             if edited.is_empty() && is_same {
                 continue;
             }
@@ -246,7 +255,8 @@ impl Session {
     }
 
     /// Edits one element in place. Returns whether anything changed.
-    pub fn replace(&mut self, ctx: &Context, id: NodeId, element: Element, press: Option<f64>) -> bool {
+    pub fn replace(&mut self, ctx: &Context, id: NodeId, mut element: Element, press: Option<f64>) -> bool {
+        element.unlink_changed(&self.document.variables);
         if *self.document.element(id) == element {
             return false;
         }
@@ -347,6 +357,16 @@ impl Session {
             Command::RemoveConstraint(index) => {
                 self.document.constraints.remove(index);
             }
+            Command::AddVariable(value) => {
+                self.add_variable(value);
+            }
+            Command::ExtractVariable(id, properties) => {
+                let value = self.document.element(id).property(properties[0]).expect("the element has this property");
+                let variable = self.add_variable(value);
+                self.document.element_mut(id).links.extend(properties.into_iter().map(|property| (property, variable)));
+            }
+            Command::SetVariable(id, variable) => self.document.set_variable(id, variable),
+            Command::RemoveVariable(id) => self.document.remove_variable(id),
             Command::SetBackend(backend) => {
                 self.backend = backend;
                 self.is_moving = true;
@@ -363,6 +383,14 @@ impl Session {
                 }
             }
         }
+    }
+
+    pub fn add_variable(&mut self, value: Value) -> VariableId {
+        let kind = if matches!(value, Value::Color(_)) { "Color" } else { "Distance" };
+        let is_taken = |name: &String| self.document.variables.values().any(|variable| variable.name == *name);
+        let mut names = (1..).map(|number| format!("{kind} {number}"));
+        let name = names.find(|name| !is_taken(name)).expect("numbers do not run out");
+        self.document.add_variable(Variable { name, value })
     }
 
     pub fn add_element(&mut self) {
@@ -647,14 +675,19 @@ impl Session {
             (rect[across], rect[across + 2]) = (a[across].min(b[across]), a[across + 2].max(b[across + 2]));
             zones.push(SpacingZone { kind: Spacing::Gap, rect, axis, sign: 1.0 });
         }
-        let ([left, top, right, bottom], padding) = (self.rect(id), element.padding);
+        let [left, top, right, bottom] = self.rect(id);
+        let [inner_left, inner_top, inner_right, inner_bottom] =
+            [left + element.padding[0], top + element.padding[1], right - element.padding[2], bottom - element.padding[3]];
         let sides = [
-            ([left, top, left + padding, bottom], 0, 1.0),
-            ([right - padding, top, right, bottom], 0, -1.0),
-            ([left + padding, top, right - padding, top + padding], 1, 1.0),
-            ([left + padding, bottom - padding, right - padding, bottom], 1, -1.0),
+            [left, top, inner_left, bottom],
+            [inner_left, top, inner_right, inner_top],
+            [inner_right, top, right, bottom],
+            [inner_left, inner_bottom, inner_right, bottom],
         ];
-        zones.extend(sides.map(|(rect, axis, sign)| SpacingZone { kind: Spacing::Padding, rect, axis, sign }));
+        zones.extend(sides.into_iter().enumerate().map(|(side, rect)| {
+            let sign = if side < 2 { 1.0 } else { -1.0 };
+            SpacingZone { kind: Spacing::Padding(side), rect, axis: side % 2, sign }
+        }));
         zones
     }
 

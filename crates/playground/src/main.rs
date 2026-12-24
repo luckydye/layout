@@ -126,7 +126,7 @@ fn main() -> eframe::Result {
         Box::new(|creation| {
             theme::apply(&creation.egui_ctx);
             let render_state = creation.wgpu_render_state.clone().expect("the wgpu renderer is active");
-            Ok(Box::new(Playground { render_state, session: None, stage: Stage::new(), overlay: Overlay { tab: TreeTab::Elements, renaming: None, placed: None }, was_editing: false, last_press: None }))
+            Ok(Box::new(Playground { render_state, session: None, stage: Stage::new(), overlay: Overlay { tab: TreeTab::Elements, renaming: None, naming: None, placed: None }, was_editing: false, last_press: None }))
         }),
     )
 }

@@ -2,6 +2,7 @@
 
 use crate::constraint::{Axis::{self, *}, Constraint, NodeId, Relation::*, Rule, Strength::*, anchor};
 use crate::document::*;
+use crate::variables::{Property, Value, Variable};
 
 pub const INK: [f32; 4] = [0.13, 0.12, 0.11, 1.0];
 pub const MUTED: [f32; 4] = [0.43, 0.40, 0.37, 1.0];
@@ -35,7 +36,7 @@ pub fn column(gap: f64) -> Layout {
 }
 
 pub fn panel(name: &str, layout: Layout, padding: f64) -> Element {
-    Element { layout, padding, ..Element::new(name) }
+    Element { layout, padding: [padding; 4], ..Element::new(name) }
 }
 
 pub fn card(name: &str, layout: Layout, padding: f64) -> Element {
@@ -236,7 +237,8 @@ pub fn showcase() -> Document {
 
     let tags = d.add(Some(plan), panel("Tags", Layout::Wrap { gap: 7.0 }, 0.0));
     for name in ["Dogs welcome", "Spring water", "Open ridge", "Hut at the end", "Bring a lamp"] {
-        let mut tag = panel(name, row(0.0, Align::Center), 7.0);
+        let mut tag = panel(name, row(0.0, Align::Center), 6.0);
+        (tag.padding[0], tag.padding[2]) = (11.0, 11.0);
         tag.style = Style { border: hex(0xA9B0CC, 0.45), border_width: 1.0, radius: 15.0, ..Style::NONE };
         let tag = d.add(Some(tags), tag);
         d.add(Some(tag), text(name, 12.0, haze, Role::Paragraph));
@@ -252,6 +254,27 @@ pub fn showcase() -> Document {
         button.semantics.focusable = true;
         let button = d.add(Some(actions), button);
         d.add(Some(button), text(name, 15.0, ink, Role::Paragraph));
+    }
+    let distances = [&Property::PADDING[..], &[Property::Gap]].concat();
+    let variables = [
+        ("Night", Value::Color(night), &Property::COLORS[..]),
+        ("Tile", Value::Color(tile), &Property::COLORS[..]),
+        ("Cream", Value::Color(cream), &Property::COLORS[..]),
+        ("Haze", Value::Color(haze), &Property::COLORS[..]),
+        ("Amber", Value::Color(amber), &Property::COLORS[..]),
+        ("Space", Value::Distance(18.0), &distances),
+        ("Small space", Value::Distance(10.0), &distances),
+        ("Corners", Value::Distance(14.0), &[Property::Radius]),
+    ];
+    for (name, value, properties) in variables {
+        let variable = d.add_variable(Variable { name: name.into(), value });
+        for id in d.subtree(root) {
+            for property in properties {
+                if d.element(id).property(*property) == Some(value) {
+                    d.element_mut(id).links.insert(*property, variable);
+                }
+            }
+        }
     }
     d
 }

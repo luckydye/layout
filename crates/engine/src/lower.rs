@@ -472,7 +472,7 @@ pub fn lower_size(
                 prefer(value, AtMost, material.expansion);
             }
             (Preferred::Content, Some(shaped)) if axis == Axis::X => {
-                let natural = shaped.unwrapped_width() + 2.0 * element.padding;
+                let natural = shaped.unwrapped_width() + element.padding[0] + element.padding[2];
                 if !filled || share.is_some() {
                     prefer(natural, AtLeast, material.compliance);
                     prefer(natural, AtMost, material.expansion);
@@ -484,7 +484,7 @@ pub fn lower_size(
                     problem.add(Constraint { rule, strength });
                 }
                 if material.compliance > 0.0 {
-                    let value = shaped.longest_word() + 2.0 * element.padding;
+                    let value = shaped.longest_word() + element.padding[0] + element.padding[2];
                     let rule = Rule::Extent { node: id, axis, value, relation: AtLeast };
                     problem.add(Constraint { rule, strength: Yielding { force: force::WORD } });
                 }
@@ -557,28 +557,28 @@ pub fn lower_free(document: &Document, id: NodeId, element: &Element, problem: &
             let mut hold = |at, offset, strength| {
                 problem.add(place(anchor(*child, axis, at), anchor(id, axis, at), offset, Equal, strength));
             };
-            let padding = element.padding;
+            let [before, after] = element.paddings(axis);
             match child_element.hold[axis as usize] {
                 Hold::Position => {
                     if let Some(strength) = position_strength(child_element) {
                         hold(0.0, child_element.position[axis as usize], strength);
                     }
                 }
-                Hold::Start(distance) => hold(0.0, padding + distance, Required),
-                Hold::Center(distance) => hold(0.5, distance, Required),
-                Hold::End(distance) => hold(1.0, -padding - distance, Required),
+                Hold::Start(distance) => hold(0.0, before + distance, Required),
+                Hold::Center(distance) => hold(0.5, (before - after) / 2.0 + distance, Required),
+                Hold::End(distance) => hold(1.0, -after - distance, Required),
                 Hold::Stretch([start, end]) => {
-                    hold(0.0, padding + start, Required);
+                    hold(0.0, before + start, Required);
                     // Gives way if the content needs more.
-                    hold(1.0, -padding - end, Yielding { force: force::FILL });
+                    hold(1.0, -after - end, Yielding { force: force::FILL });
                 }
             }
             if is_hugging(document, element, axis) {
                 if matches!(child_element.hold[axis as usize], Hold::Center(_) | Hold::End(_)) {
                     let strength = Yielding { force: force::CONTAIN };
-                    problem.add(place(anchor(*child, axis, 0.0), anchor(id, axis, 0.0), padding, AtLeast, strength));
+                    problem.add(place(anchor(*child, axis, 0.0), anchor(id, axis, 0.0), before, AtLeast, strength));
                 }
-                contain_end(id, *child, axis, element.padding, problem);
+                contain_end(id, *child, axis, after, problem);
             }
         }
     }
@@ -601,9 +601,9 @@ pub fn lower_flex(
     let (Some(first), Some(last)) = (element.children.first(), element.children.last()) else { return };
     let main = main_axis(&element.layout).expect("a row or column");
     let cross = main.cross();
-    let padding = element.padding;
-    let start = (anchor(*first, main, 0.0), anchor(id, main, 0.0), padding);
-    let end = (anchor(*last, main, 1.0), anchor(id, main, 1.0), -padding);
+    let [before, after] = element.paddings(main);
+    let start = (anchor(*first, main, 0.0), anchor(id, main, 0.0), before);
+    let end = (anchor(*last, main, 1.0), anchor(id, main, 1.0), -after);
     let mut attach = |(a, b, offset), relation, strength| {
         problem.add(place(a, b, offset, relation, strength));
     };
@@ -632,7 +632,7 @@ pub fn lower_flex(
                 attach(start, AtLeast, contain);
                 attach(end, AtMost, contain);
                 // Equal space before the first and after the last child.
-                let rule = Rule::Center { first: *first, last: *last, container: id, axis: main };
+                let rule = Rule::Center { first: *first, last: *last, container: id, axis: main, offset: (before - after) / 2.0 };
                 problem.add(Constraint { rule, strength: Required });
             }
         }
@@ -649,11 +649,12 @@ pub fn lower_flex(
         }
     }
 
+    let [before, after] = element.paddings(cross);
     for child in &element.children {
         let is_sized = document.element(*child).size[cross as usize].preferred != Preferred::Content;
         let align = if align == Align::Stretch && is_sized { Align::Start } else { align };
-        let low = (anchor(*child, cross, 0.0), anchor(id, cross, 0.0), padding);
-        let high = (anchor(*child, cross, 1.0), anchor(id, cross, 1.0), -padding);
+        let low = (anchor(*child, cross, 0.0), anchor(id, cross, 0.0), before);
+        let high = (anchor(*child, cross, 1.0), anchor(id, cross, 1.0), -after);
         let mut attach = |(a, b, offset), relation, strength| {
             problem.add(place(a, b, offset, relation, strength));
         };
@@ -667,7 +668,7 @@ pub fn lower_flex(
                 attach(low, AtLeast, contain);
             }
             Align::Center => {
-                attach((anchor(*child, cross, 0.5), anchor(id, cross, 0.5), 0.0), Equal, Required);
+                attach((anchor(*child, cross, 0.5), anchor(id, cross, 0.5), (before - after) / 2.0), Equal, Required);
                 attach(high, AtMost, contain);
             }
             Align::Stretch => {
@@ -783,19 +784,20 @@ pub fn lower_grid(
             }
             let start = anchor(node, axis, 0.0);
             if i == 0 {
-                problem.add(place(start, anchor(id, axis, 0.0), element.padding, Equal, Required));
+                problem.add(place(start, anchor(id, axis, 0.0), element.paddings(axis)[0], Equal, Required));
             } else {
                 problem.add(place(start, anchor(node - 1, axis, 1.0), gap, Equal, Required));
             }
         }
         let last = anchor(guide + tracks.len() as u32 - 1, axis, 1.0);
         let edge = anchor(id, axis, 1.0);
+        let after = element.paddings(axis)[1];
         if is_hugging(document, element, axis) {
-            problem.add(place(last, edge, -element.padding, Equal, Required));
+            problem.add(place(last, edge, -after, Equal, Required));
         } else {
-            problem.add(place(last, edge, -element.padding, AtMost, contain));
+            problem.add(place(last, edge, -after, AtMost, contain));
             if has_fractions {
-                problem.add(place(last, edge, -element.padding, Equal, Yielding { force: force::FILL }));
+                problem.add(place(last, edge, -after, Equal, Yielding { force: force::FILL }));
             }
         }
     }

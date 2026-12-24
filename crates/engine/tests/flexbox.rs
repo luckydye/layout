@@ -25,7 +25,7 @@ impl Random {
 
 pub fn random_container(random: &mut Random, element: &mut Element, style: &mut Style) {
     let gap = random.next(20) as f64;
-    let padding = random.next(20) as f64;
+    let padding = [0; 4].map(|_| random.next(20) as f64);
     let (justify, justify_content) = random.pick(&[
         (Justify::Start, JustifyContent::START),
         (Justify::Center, JustifyContent::CENTER),
@@ -44,8 +44,8 @@ pub fn random_container(random: &mut Random, element: &mut Element, style: &mut 
     style.justify_content = justify_content;
     style.align_items = align_items;
     style.gap = Size { width: LengthPercentage::length(gap as f32), height: LengthPercentage::length(gap as f32) };
-    let padding = LengthPercentage::length(padding as f32);
-    style.padding = Rect { left: padding, right: padding, top: padding, bottom: padding };
+    let [left, top, right, bottom] = padding.map(|side| LengthPercentage::length(side as f32));
+    style.padding = Rect { left, right, top, bottom };
 }
 
 /// Adds random children to both trees and returns the pairs of nodes to compare.
@@ -81,9 +81,12 @@ pub fn random_children(
         } else {
             (style.min_size.height, style.max_size.height) = (low, high);
         }
-        random_container(random, &mut element, &mut style);
+        // In CSS, elements never get smaller than their padding.
+        if depth > 0 {
+            random_container(random, &mut element, &mut style);
+        }
         // CSS weighs shrinking by the base size without padding.
-        element.material.compliance = shrink * (size[main] - 2.0 * element.padding).max(0.0);
+        element.material.compliance = shrink * (size[main] - element.padding[main] - element.padding[main + 2]).max(0.0);
         let id = document.add(Some(parent), element);
         let children =
             if depth > 0 { random_children(random, document, id, depth - 1, tree, pairs) } else { vec![] };
@@ -96,9 +99,19 @@ pub fn random_children(
 
 #[test]
 fn matches_css_flexbox() {
+    compare_with_css(200.0, 1);
+}
+
+/// Children never have to shrink or stick out.
+#[test]
+fn matches_css_flexbox_with_room() {
+    compare_with_css(1000.0, 0);
+}
+
+pub fn compare_with_css(smallest: f64, depth: usize) {
     for seed in 0..300 {
         let mut random = Random(seed);
-        let size = [200.0 + random.next(600) as f64, 200.0 + random.next(600) as f64];
+        let size = [0; 2].map(|_| smallest + random.next(600) as f64);
         let mut root = Element::new("Root");
         root.size = size.map(Extent::px);
         let mut style = Style {
@@ -111,7 +124,7 @@ fn matches_css_flexbox() {
         let mut tree = TaffyTree::new();
         tree.disable_rounding();
         let mut pairs = vec![];
-        let children = random_children(&mut random, &mut document, root, 1, &mut tree, &mut pairs);
+        let children = random_children(&mut random, &mut document, root, depth, &mut tree, &mut pairs);
         let root_node = tree.new_with_children(style, &children).expect("a valid root");
         tree.compute_layout(root_node, Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent })
             .expect("a layout");
