@@ -23,8 +23,8 @@ one card is open at a time.
 Drag a selected element within its row, column or grid to reorder it, or outside to take it out. Drop
 it on a container to put it in. Hold `Cmd` to put it into the innermost element under the pointer.
 
-While resizing, an edge snaps where the element fills its container, or fits its content if nothing
-stretches it. It then keeps following that size instead of a fixed one.
+While resizing, an edge snaps where the element fits its content, and where it fills its container. It
+then keeps following that size instead of a fixed one.
 
 Click a size in the label below an element to type an exact one.
 

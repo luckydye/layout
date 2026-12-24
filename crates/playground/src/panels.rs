@@ -540,7 +540,7 @@ pub fn layout(ui: &mut Ui, element: &mut Element, resolved: [f64; 2]) {
         element.layout = options[index].0.clone();
     }
     // Wrapping needs a width to wrap at.
-    if matches!(element.layout, Layout::Wrap { .. }) && !was_wrap && element.size[0].preferred == Preferred::Content {
+    if matches!(element.layout, Layout::Wrap { .. }) && !was_wrap && element.size[0].preferred.is_content() {
         element.size[0].preferred = Preferred::Px(resolved[0].round());
     }
     match &mut element.layout {

@@ -30,9 +30,19 @@ impl Material {
 pub enum Preferred {
     Px(f64),
     /// As small as the content allows. For text this is the unwrapped width and the wrapped height.
+    /// Containers may stretch it.
     Content,
+    /// Like `Content`, but never stretched.
+    Hug,
     /// No preference: constraints alone decide, for example an aspect ratio.
     Any,
+}
+
+impl Preferred {
+    /// Whether the content decides the size, unless the container stretches it.
+    pub fn is_content(self) -> bool {
+        matches!(self, Preferred::Content | Preferred::Hug)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +54,8 @@ pub struct Extent {
 
 impl Extent {
     pub const CONTENT: Extent = Extent { preferred: Preferred::Content, min: 0.0, max: f64::INFINITY };
+
+    pub const HUG: Extent = Extent { preferred: Preferred::Hug, ..Extent::CONTENT };
 
     pub const ANY: Extent = Extent { preferred: Preferred::Any, ..Extent::CONTENT };
 

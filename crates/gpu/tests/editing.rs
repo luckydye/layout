@@ -23,7 +23,7 @@ impl Random {
 pub fn edit(document: &mut Document, random: &mut Random) {
     let root = document.roots[random.next(document.roots.len())];
     let children = document.element(root).children.clone();
-    match random.next(8) {
+    match random.next(9) {
         0 if document.element(root).text.is_none() => {
             document.add(Some(root), Element { size: [Extent::px(60.0), Extent::px(24.0)], ..Element::new("New") });
         }
@@ -46,6 +46,10 @@ pub fn edit(document: &mut Document, random: &mut Random) {
         6 => {
             let width = 260.0 + random.next(100) as f64;
             document.element_mut(root).size[0] = if random.next(3) == 0 { Extent::CONTENT } else { Extent::px(width) };
+        }
+        7 if !children.is_empty() => {
+            let extent = &mut document.element_mut(children[random.next(children.len())]).size[0];
+            *extent = if *extent == Extent::HUG { Extent::CONTENT } else { Extent::HUG };
         }
         _ => {
             // Joins two cards into one part, or separates those joined first.

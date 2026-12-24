@@ -198,7 +198,7 @@ pub fn sizing(ui: &mut Ui, axis: Axis, options: &[Sizing], current: Option<Sizin
     let find = |wanted: Sizing| options.iter().copied().find(|option| kind(option) == kind(&wanted));
     let choices = [
         (find(Sizing::Fixed(0.0)), "Fixed", "Always this size", ""),
-        (find(Sizing::Fit), "Fit", "As large as its content", "Its container stretches it, or it needs a width to wrap at"),
+        (find(Sizing::Fit), "Fit", "As large as its content", "It needs a width to wrap at"),
         (find(Sizing::Fill(None)), "Fill", "As large as the container allows", "Its container does not hand out space here"),
     ];
     let segments = choices.map(|(option, name, hint, reason)| Segment {

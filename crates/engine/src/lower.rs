@@ -182,7 +182,7 @@ pub fn is_filled(document: &Document, element: &Element, axis: Axis) -> bool {
 }
 
 pub fn is_hugging(document: &Document, element: &Element, axis: Axis) -> bool {
-    element.size[axis as usize].preferred == Preferred::Content && !is_filled(document, element, axis)
+    element.size[axis as usize].preferred.is_content() && !is_filled(document, element, axis)
 }
 
 /// Explains why a document has no layout, if it has none.
@@ -229,7 +229,7 @@ pub fn check_element(document: &Document, element: &Element) -> Result<(), Strin
 pub fn starting_rect(element: &Element) -> [f64; 4] {
     let [width, height] = element.size.map(|extent| match extent.preferred {
         Preferred::Px(value) => value,
-        Preferred::Content | Preferred::Any => extent.min,
+        Preferred::Content | Preferred::Hug | Preferred::Any => extent.min,
     });
     let [x, y] = element.position;
     [x, y, x + width, y + height]
@@ -471,7 +471,7 @@ pub fn lower_size(
                 prefer(value, AtLeast, if can_shrink { material.compliance } else { 0.0 });
                 prefer(value, AtMost, material.expansion);
             }
-            (Preferred::Content, Some(shaped)) if axis == Axis::X => {
+            (Preferred::Content | Preferred::Hug, Some(shaped)) if axis == Axis::X => {
                 let natural = shaped.unwrapped_width() + element.padding[0] + element.padding[2];
                 if !filled || share.is_some() {
                     prefer(natural, AtLeast, material.compliance);
@@ -489,13 +489,13 @@ pub fn lower_size(
                     problem.add(Constraint { rule, strength: Yielding { force: force::WORD } });
                 }
             }
-            (Preferred::Content, Some(_)) => {}
-            (Preferred::Content, None) if filled => {
+            (Preferred::Content | Preferred::Hug, Some(_)) => {}
+            (Preferred::Content | Preferred::Hug, None) if filled => {
                 if share.is_some() {
                     prefer(0.0, AtMost, material.expansion);
                 }
             }
-            (Preferred::Content, None) => {
+            (Preferred::Content | Preferred::Hug, None) => {
                 let is_tight = !element.children.is_empty()
                     && (main_axis(&element.layout) == Some(axis)
                         || matches!(element.layout, Layout::Grid { .. })
@@ -526,13 +526,17 @@ pub fn lower_size(
 /// Whether the parent's size on this axis comes from its children.
 pub fn follows_content(document: &Document, element: &Element, axis: Axis) -> bool {
     let Some(parent) = element.parent.map(|parent| document.element(parent)) else { return false };
-    match &parent.layout {
+    let has_content_track = match &parent.layout {
         Layout::Grid { columns, rows, .. } => {
             let tracks = if axis == Axis::X { columns } else { rows };
             tracks.contains(&Track::Content)
         }
-        _ => is_hugging(document, parent, axis),
-    }
+        _ => false,
+    };
+    has_content_track
+        || is_hugging(document, parent, axis)
+        // Stretched to a container that itself follows its content.
+        || is_filled(document, parent, axis) && follows_content(document, parent, axis)
 }
 
 /// Registers the flow items added since `first` and ties the container height to them.
@@ -651,8 +655,8 @@ pub fn lower_flex(
 
     let [before, after] = element.paddings(cross);
     for child in &element.children {
-        let is_sized = document.element(*child).size[cross as usize].preferred != Preferred::Content;
-        let align = if align == Align::Stretch && is_sized { Align::Start } else { align };
+        let can_stretch = document.element(*child).size[cross as usize].preferred == Preferred::Content;
+        let align = if align == Align::Stretch && !can_stretch { Align::Start } else { align };
         let low = (anchor(*child, cross, 0.0), anchor(id, cross, 0.0), before);
         let high = (anchor(*child, cross, 1.0), anchor(id, cross, 1.0), -after);
         let mut attach = |(a, b, offset), relation, strength| {
@@ -806,9 +810,9 @@ pub fn lower_grid(
         for (axis, start, span) in
             [(Axis::X, cell.column, cell.column_span), (Axis::Y, cell.row, cell.row_span)]
         {
-            let is_content = document.element(*child).size[axis as usize].preferred == Preferred::Content;
+            let can_stretch = document.element(*child).size[axis as usize].preferred == Preferred::Content;
             let end = anchor(guide + (start + span) as u32 - 1, axis, 1.0);
-            let relation = if is_content { Equal } else { AtMost };
+            let relation = if can_stretch { Equal } else { AtMost };
             problem.add(place(anchor(*child, axis, 0.0), anchor(guide + start as u32, axis, 0.0), 0.0, Equal, Required));
             problem.add(place(anchor(*child, axis, 1.0), end, 0.0, relation, contain));
         }

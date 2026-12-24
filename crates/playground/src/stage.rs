@@ -5,7 +5,7 @@ use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
 use layout_engine::constraint::{Anchor, Axis, NodeId, Rule, Strength};
-use layout_engine::document::{Element, Extent, Hold, Preferred, Role, tab_sequence};
+use layout_engine::document::{Element, Extent, Hold, Role, tab_sequence};
 use layout_gpu::renderer::{Camera, Canvas, RenderPipelines, Scene};
 use std::sync::Arc;
 
@@ -446,7 +446,7 @@ impl Stage {
         let element = session.document.element(id);
         let is_snapped = |axis: usize| {
             let is_stretched = matches!(element.hold[axis], Hold::Stretch(_));
-            sides[axis] != 0.0 && element.size[axis].preferred == Preferred::Content && !is_stretched
+            sides[axis] != 0.0 && element.size[axis].preferred.is_content() && !is_stretched
         };
         let stroke = Stroke::new(4.0, theme::SPRING);
         if is_snapped(0) {

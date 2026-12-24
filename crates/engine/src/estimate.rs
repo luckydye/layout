@@ -177,7 +177,7 @@ impl Estimate<'_> {
         let extent = element.size[axis as usize];
         let size = match extent.preferred {
             Preferred::Px(value) => value,
-            Preferred::Content => content,
+            Preferred::Content | Preferred::Hug => content,
             Preferred::Any => 0.0,
         };
         let (node, size) = (self.node(id), size.clamp(extent.min, extent.max));
@@ -286,11 +286,11 @@ impl Estimate<'_> {
             }
             Layout::Row { align, .. } | Layout::Column { align, .. } => {
                 let place = |(own, child): (f64, &&Element)| {
-                    let is_content = child.size[axis as usize].preferred == Preferred::Content;
+                    let preferred = child.size[axis as usize].preferred;
                     // Text would rather wrap than stick out.
-                    let own = if is_content && axis == Axis::X { own.min(size) } else { own };
+                    let own = if preferred.is_content() && axis == Axis::X { own.min(size) } else { own };
                     match align {
-                        Align::Stretch if is_content => [0.0, size],
+                        Align::Stretch if preferred == Preferred::Content => [0.0, size],
                         Align::Start | Align::Stretch => [0.0, own],
                         Align::Center => [(size - own) / 2.0, own],
                         Align::End => [size - own, own],
@@ -327,7 +327,13 @@ impl Estimate<'_> {
                     let guide = self.node(guides.end - 1 - is_first as NodeId) * 4;
                     self.x[guide..guide + 4].copy_from_slice(&[0.0, 0.0, unit[0], unit[1]]);
                 }
-                spans.iter().map(|[first, last]| [starts[*first], starts[*last] + sizes[*last] - starts[*first]]).collect()
+                let place = |([first, last], child): (&[usize; 2], &NodeId)| {
+                    let whole = starts[*last] + sizes[*last] - starts[*first];
+                    let is_hugging = document.element(*child).size[axis as usize].preferred == Preferred::Hug;
+                    let natural = self.natural[self.node(*child)][axis as usize];
+                    [starts[*first], if is_hugging { natural.min(whole) } else { whole }]
+                };
+                spans.iter().zip(&element.children).map(place).collect()
             }
         };
         for (child, [at, size]) in element.children.iter().zip(spans) {

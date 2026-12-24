@@ -775,7 +775,7 @@ impl Session {
             Preferred::Content if is_filled(&self.document, element, axis) => {
                 Some(Sizing::Fill(is_shared.then_some(fraction)))
             }
-            Preferred::Content => Some(Sizing::Fit),
+            Preferred::Content | Preferred::Hug => Some(Sizing::Fit),
             Preferred::Any => None,
         }
     }
@@ -790,7 +790,7 @@ impl Session {
         let is_stretched = !is_shared && is_filled(&self.document, &free, axis);
         // Wrapping containers need a width to wrap at.
         let is_wrapping = axis == Axis::X && matches!(element.layout, Layout::Wrap { .. });
-        if (!is_stretched || self.is_free(element)) && !is_wrapping {
+        if !is_wrapping {
             options.push(Sizing::Fit);
         }
         if is_shared {
@@ -822,7 +822,8 @@ impl Session {
         let extent = &mut element.size[axis as usize];
         extent.preferred = match sizing {
             Sizing::Fixed(size) => Preferred::Px(size.clamp(extent.min, extent.max)),
-            Sizing::Fit | Sizing::Fill(_) => Preferred::Content,
+            Sizing::Fit => Preferred::Hug,
+            Sizing::Fill(_) => Preferred::Content,
         };
     }
 
