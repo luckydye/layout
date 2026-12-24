@@ -117,8 +117,8 @@ pub struct Lowered {
     pub shares: HashMap<NodeId, (NodeId, Block)>,
 }
 
-/// Ids of generated nodes start here, far above those of elements.
-pub const FIRST_GUIDE: NodeId = 1 << 31;
+/// Ids of generated nodes start here, above those of every peer.
+pub const FIRST_GUIDE: NodeId = (u32::MAX as NodeId) << 32;
 
 /// Hands out ids for generated nodes.
 pub struct Guides {
@@ -237,7 +237,7 @@ pub fn starting_rect(element: &Element) -> [f64; 4] {
 
 /// Panics if `check` rejects the document.
 pub fn lower(document: &Document, shaper: &dyn Shaper) -> Lowered {
-    lower_part(document, &document.roots, &document.constraints, shaper)
+    lower_part(document, &document.roots, &document.constraints.values().copied().collect::<Vec<_>>(), shaper)
 }
 
 /// Compiles the trees below `roots`. `constraints` must not mention any others.
@@ -347,7 +347,7 @@ pub fn relower(document: &Document, shaper: &dyn Shaper, lowered: &mut Lowered, 
         }
         let share = element.parent.and_then(|parent| lowered.shares.get(&parent)).map(|(guide, _)| *guide);
         let old = lowered.blocks[&id].clone();
-        if old.guides.len() != guide_count(document, element) {
+        if old.guides.end - old.guides.start != guide_count(document, element) as NodeId {
             return false;
         }
         let mut guides = Guides { next: old.guides.start, exist: true };
@@ -772,7 +772,7 @@ pub fn lower_grid(
         let has_fractions = fractions > 0.0;
         let share = has_fractions.then(|| add_share(element, [fractions, 0.0], guides, problem));
         for (i, track) in tracks.iter().enumerate() {
-            let node = guide + i as u32;
+            let node = guide + i as NodeId;
             let mut size = |value, relation, strength| {
                 problem.add(Constraint { rule: Rule::Extent { node, axis, value, relation }, strength });
             };
@@ -793,7 +793,7 @@ pub fn lower_grid(
                 problem.add(place(start, anchor(node - 1, axis, 1.0), gap, Equal, Required));
             }
         }
-        let last = anchor(guide + tracks.len() as u32 - 1, axis, 1.0);
+        let last = anchor(guide + tracks.len() as NodeId - 1, axis, 1.0);
         let edge = anchor(id, axis, 1.0);
         let after = element.paddings(axis)[1];
         if is_hugging(document, element, axis) {
@@ -811,9 +811,9 @@ pub fn lower_grid(
             [(Axis::X, cell.column, cell.column_span), (Axis::Y, cell.row, cell.row_span)]
         {
             let can_stretch = document.element(*child).size[axis as usize].preferred == Preferred::Content;
-            let end = anchor(guide + (start + span) as u32 - 1, axis, 1.0);
+            let end = anchor(guide + (start + span) as NodeId - 1, axis, 1.0);
             let relation = if can_stretch { Equal } else { AtMost };
-            problem.add(place(anchor(*child, axis, 0.0), anchor(guide + start as u32, axis, 0.0), 0.0, Equal, Required));
+            problem.add(place(anchor(*child, axis, 0.0), anchor(guide + start as NodeId, axis, 0.0), 0.0, Equal, Required));
             problem.add(place(anchor(*child, axis, 1.0), end, 0.0, relation, contain));
         }
     }

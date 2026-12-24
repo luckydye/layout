@@ -40,7 +40,7 @@ pub fn edit(document: &mut Document, random: &mut Random) {
                 // Contents that overflow can rest in more than one place, so there is nothing to compare.
                 document.element_mut(root).size[0] = Extent::CONTENT;
                 document.reparent(root, Some(other), None);
-                document.constraints.retain(|constraint| !constraint.rule.nodes().contains(&root));
+                document.constraints.retain(|_, constraint| !constraint.rule.nodes().contains(&root));
             }
         }
         6 => {
@@ -54,13 +54,13 @@ pub fn edit(document: &mut Document, random: &mut Random) {
         _ => {
             // Joins two cards into one part, or separates those joined first.
             let other = document.roots[random.next(document.roots.len())];
-            let is_free = |id: NodeId| document.constraints.iter().all(|c| !c.rule.nodes().contains(&id));
+            let is_free = |id: NodeId| document.constraints.values().all(|c| !c.rule.nodes().contains(&id));
             if other != root && is_free(root) {
                 let [a, b] = [root, other].map(|id| anchor(id, Axis::Y, 0.0));
                 let rule = Rule::Place { a, b, offset: 40.0, relation: Relation::AtLeast };
-                document.constraints.push(Constraint { rule, strength: Strength::Required });
-            } else if !document.constraints.is_empty() {
-                document.constraints.remove(0);
+                document.constrain(Constraint { rule, strength: Strength::Required });
+            } else {
+                document.constraints.pop_first();
             }
         }
     }
@@ -98,7 +98,7 @@ fn editing_matches_starting_over() {
             for (key, (geometry, _)) in keys.iter().zip(solver.read(&device, &queue, &keys)) {
                 let lowered = &parts.parts[key].lowered;
                 let is_own = |constraint: &&Constraint| parts.key_of(&document, constraint.rule.nodes()[0]) == *key;
-                let constraints: Vec<Constraint> = document.constraints.iter().filter(is_own).copied().collect();
+                let constraints: Vec<Constraint> = document.constraints.values().filter(is_own).copied().collect();
                 let fresh = lower_part(&document, &lowered.roots, &constraints, &FixedWidthShaper);
                 assert!(*lowered == fresh, "seed {seed}, step {step}: part {key} is out of date");
                 let problem = &fresh.problem;

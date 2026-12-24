@@ -73,7 +73,7 @@ fn layout_does_not_depend_on_the_path_of_a_drag() {
     let still = document.add(None, square(0.0, 0.0));
     let moved = document.add(None, square(-300.0, 10.0));
     let rule = Rule::Separate { a: still, b: moved, gap: 8.0 };
-    document.constraints.push(Constraint { rule, strength: Strength::Required });
+    document.constrain(Constraint { rule, strength: Strength::Required });
     for side in [-1.0, 1.0] {
         drag(&document, moved, &[[side * 90.0, 10.0], [side * 40.0, 10.0], [10.0, 20.0]]);
     }

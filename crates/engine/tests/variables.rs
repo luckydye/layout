@@ -1,5 +1,6 @@
 //! Changing a variable moves everything that is linked to it, through an incremental compile.
 
+use layout_engine::constraint::NodeId;
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Element, Extent};
 use layout_engine::lower::{FixedWidthShaper, lower_part};
@@ -15,7 +16,7 @@ pub fn measure(document: &Document, parts: &Parts) -> Vec<[f64; 2]> {
         let problem = &part.lowered.problem;
         assert!(part.lowered == lower_part(document, &[*root], &[], &FixedWidthShaper), "row {root} is out of date");
         let solution = solve(problem, &part.plan, &mut State::new(problem), Settings::REST);
-        let edge = |id: u32, side: usize| solution.x[problem.index[&id] * 4 + side];
+        let edge = |id: NodeId, side: usize| solution.x[problem.index[&id] * 4 + side];
         let children = &document.element(*root).children;
         [edge(children[0], 0) - edge(*root, 0), edge(children[1], 0) - edge(children[0], 2)]
             .map(|distance| (distance * 100.0).round() / 100.0)

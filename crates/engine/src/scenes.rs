@@ -88,7 +88,7 @@ pub fn showcase() -> Document {
     let root = window(&mut d, "Ridge walk", 1160.0, 740.0, row(28.0, Align::Stretch), 20.0);
     d.element_mut(root).style = Style { fill: night, radius: 32.0, shadow: 40.0, clip: true, ..Style::NONE };
 
-    let require = |d: &mut Document, rule| d.constraints.push(Constraint { rule, strength: Required });
+    let require = |d: &mut Document, rule| d.constrain(Constraint { rule, strength: Required });
     let place = |d: &mut Document, a, b, offset, relation| require(d, Rule::Place { a, b, offset, relation });
     let scale = |d: &mut Document, a, b, ratio| {
         require(d, Rule::Proportion { a, b, ratio, offset: 0.0, relation: Equal });
@@ -348,7 +348,7 @@ pub fn application() -> Document {
         bar.size[1] = Extent::ANY;
         let bar = d.add(Some(bars), bar);
         let rule = Rule::Proportion { a: (bar, Y), b: (bars, Y), ratio: share, offset: 0.0, relation: Equal };
-        d.constraints.push(Constraint { rule, strength: Required });
+        d.constrain(Constraint { rule, strength: Required });
     }
     let mut notes = card("Notes", column(10.0), 16.0);
     notes.cell = Some(Cell { column: 2, row: 1, column_span: 1, row_span: 1 });
@@ -384,7 +384,7 @@ pub fn article() -> Document {
     figure.semantics.role = Role::Image;
     let figure = d.add(Some(split), figure);
     let rule = Rule::Proportion { a: (figure, Y), b: (figure, X), ratio: 0.625, offset: 0.0, relation: Equal };
-    d.constraints.push(Constraint { rule, strength: Required });
+    d.constrain(Constraint { rule, strength: Required });
     d.add(Some(split), fluid(text("The image keeps its aspect ratio while the caption takes the remaining width and wraps.", 14.0, MUTED, Role::Paragraph), 0));
     d.add(Some(page), text("Engineers break the rhythm rather than resist it. Dampers near the anchorage turn motion into heat, and thin spiral ribs stop the vortices from lining up. The cable still moves, only never in step.", 16.0, INK, Role::Paragraph));
     d
@@ -402,7 +402,7 @@ pub fn canvas() -> Document {
     let partner = d.add(Some(b), at(block("Partner", 160.0, 90.0, ELASTIC), 50.0, 20.0));
     // These two have different parents and still share a centre line.
     let rule = Rule::Place { a: anchor(partner, Y, 0.5), b: anchor(hero, Y, 0.5), offset: 0.0, relation: Equal };
-    d.constraints.push(Constraint { rule, strength: Required });
+    d.constrain(Constraint { rule, strength: Required });
 
     let mut pile = vec![];
     for i in 0..5 {
@@ -414,12 +414,12 @@ pub fn canvas() -> Document {
     for (i, first) in pile.iter().enumerate() {
         for second in &pile[i + 1..] {
             let rule = Rule::Separate { a: *first, b: *second, gap: 8.0 };
-            d.constraints.push(Constraint { rule, strength: Required });
+            d.constrain(Constraint { rule, strength: Required });
         }
         for axis in [X, Y] {
             for (at, relation, inset) in [(0.0, AtLeast, 12.0), (1.0, AtMost, -12.0)] {
                 let rule = Rule::Place { a: anchor(*first, axis, at), b: anchor(a, axis, at), offset: inset, relation };
-                d.constraints.push(Constraint { rule, strength: Required });
+                d.constrain(Constraint { rule, strength: Required });
             }
         }
     }
@@ -448,12 +448,12 @@ pub fn conflict() -> Document {
             Some(previous) => (previous, 1.0, 10.0),
         };
         let rule = Rule::Place { a: anchor(id, X, 0.0), b: anchor(target, X, at), offset, relation: Equal };
-        d.constraints.push(Constraint { rule, strength: Required });
+        d.constrain(Constraint { rule, strength: Required });
         previous = Some(id);
     }
     let last = previous.expect("three blocks");
     let rule = Rule::Place { a: anchor(last, X, 1.0), b: anchor(root, X, 1.0), offset: -10.0, relation: Equal };
-    d.constraints.push(Constraint { rule, strength: Required });
+    d.constrain(Constraint { rule, strength: Required });
     d
 }
 

@@ -75,7 +75,7 @@ impl Parts {
         for root in &document.roots {
             groups.entry(self.keys[root]).or_default().0.push(*root);
         }
-        for constraint in &document.constraints {
+        for constraint in document.constraints.values() {
             let key = self.key_of(document, constraint.rule.nodes()[0]);
             groups.get_mut(&key).expect("every root has a group").1.push(*constraint);
         }
@@ -152,7 +152,7 @@ pub fn join_roots(document: &Document) -> HashMap<NodeId, NodeId> {
     roots.sort_unstable();
     let place = |root: NodeId| roots.binary_search(&root).expect("roots are listed") as u32;
     let mut parents: Vec<u32> = (0..roots.len() as u32).collect();
-    for constraint in &document.constraints {
+    for constraint in document.constraints.values() {
         let nodes = constraint.rule.nodes();
         let first = place(document.root_of(nodes[0]));
         for node in &nodes[1..] {

@@ -1,6 +1,7 @@
 //! The element tree: ownership, semantics and authored intent. It never contains resolved geometry.
 
-use crate::constraint::{Axis, Constraint, NodeId};
+use crate::constraint::{Axis, Constraint, ConstraintId, NodeId};
+use crate::order::{Order, order_between};
 use crate::variables::{Property, Variable, VariableId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
@@ -238,6 +239,8 @@ pub struct Element {
     pub name: String,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Sorts the element among its siblings.
+    pub order: Order,
     /// Relative to the parent. Only used by roots and children of `Layout::Free`.
     pub position: [f64; 2],
     /// Only used by children of `Layout::Free`.
@@ -266,6 +269,7 @@ impl Element {
             name: name.into(),
             parent: None,
             children: vec![],
+            order: vec![],
             position: [0.0; 2],
             hold: [Hold::Position; 2],
             size: [Extent::CONTENT; 2],
@@ -289,22 +293,43 @@ impl Element {
     }
 }
 
+/// Hands out ids for everything in a document. Peers that edit the same one need different `peer`s.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ids {
+    pub peer: u32,
+    pub next: u32,
+}
+
+impl Ids {
+    pub fn take(&mut self) -> u64 {
+        assert!(self.peer < u32::MAX, "the ids of the last peer belong to generated nodes");
+        let id = (self.peer as u64) << 32 | self.next as u64;
+        self.next = self.next.checked_add(1).expect("a peer has ids left");
+        id
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
     /// Shared between copies of the document, so copying and comparing them is cheap.
     pub elements: BTreeMap<NodeId, Arc<Element>>,
     pub roots: Vec<NodeId>,
-    pub constraints: Vec<Constraint>,
+    pub constraints: BTreeMap<ConstraintId, Constraint>,
     pub variables: BTreeMap<VariableId, Variable>,
-    pub next_id: NodeId,
+    pub ids: Ids,
 }
 
 impl Document {
     pub fn add(&mut self, parent: Option<NodeId>, element: Element) -> NodeId {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.ids.take();
         self.elements.insert(id, Arc::new(Element { parent: None, children: vec![], ..element }));
         self.attach(id, parent, None);
+        id
+    }
+
+    pub fn constrain(&mut self, constraint: Constraint) -> ConstraintId {
+        let id = self.ids.take();
+        self.constraints.insert(id, constraint);
         id
     }
 
@@ -340,8 +365,9 @@ impl Document {
     /// Repeats the constraints of `source` that are only between copied elements.
     pub fn copy_constraints(&mut self, source: &Document, copies: &BTreeMap<NodeId, NodeId>) {
         let is_copied = |c: &&Constraint| c.rule.nodes().iter().all(|node| copies.contains_key(node));
-        let copied = source.constraints.iter().filter(is_copied);
-        self.constraints.extend(copied.map(|c| Constraint { rule: c.rule.with_nodes(|node| copies[&node]), ..*c }));
+        for constraint in source.constraints.values().filter(is_copied) {
+            self.constrain(Constraint { rule: constraint.rule.with_nodes(|node| copies[&node]), ..*constraint });
+        }
     }
 
     pub fn siblings(&self, parent: Option<NodeId>) -> &[NodeId] {
@@ -350,14 +376,18 @@ impl Document {
 
     /// Inserts in front of the sibling `before`, or at the end.
     pub fn attach(&mut self, id: NodeId, parent: Option<NodeId>, before: Option<NodeId>) {
-        self.element_mut(id).parent = parent;
+        let siblings = self.siblings(parent);
+        let index = before.map_or(siblings.len(), |before| {
+            siblings.iter().position(|sibling| *sibling == before).expect("`before` is a child of `parent`")
+        });
+        let order_at = |index: usize| siblings.get(index).map(|sibling| &self.element(*sibling).order[..]);
+        let order = order_between(index.checked_sub(1).and_then(order_at), order_at(index), id);
+        let element = self.element_mut(id);
+        (element.parent, element.order) = (parent, order);
         let siblings = match parent {
             Some(parent) => &mut self.element_mut(parent).children,
             None => &mut self.roots,
         };
-        let index = before.map_or(siblings.len(), |before| {
-            siblings.iter().position(|sibling| *sibling == before).expect("`before` is a child of `parent`")
-        });
         siblings.insert(index, id);
     }
 
@@ -382,7 +412,7 @@ impl Document {
     pub fn remove(&mut self, id: NodeId) {
         let removed = self.subtree(id);
         self.detach(id);
-        self.constraints.retain(|c| c.rule.nodes().iter().all(|node| !removed.contains(node)));
+        self.constraints.retain(|_, c| c.rule.nodes().iter().all(|node| !removed.contains(node)));
         for node in removed {
             self.elements.remove(&node);
         }

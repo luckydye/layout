@@ -1,10 +1,11 @@
 //! Named distances and colours that many elements share. Elements hold a copy of the value next to the
 //! link, so nothing but editing needs to know about variables.
 
+use crate::constraint::NodeId;
 use crate::document::{Document, Element};
 use std::collections::BTreeMap;
 
-pub type VariableId = u32;
+pub type VariableId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
@@ -84,7 +85,7 @@ impl Element {
 
 impl Document {
     pub fn add_variable(&mut self, variable: Variable) -> VariableId {
-        let id = self.variables.last_key_value().map_or(0, |(id, _)| id + 1);
+        let id = self.ids.take();
         self.variables.insert(id, variable);
         id
     }
@@ -109,7 +110,7 @@ impl Document {
         self.variables.remove(&id);
     }
 
-    pub fn uses(&self, id: VariableId) -> Vec<(u32, Property)> {
+    pub fn uses(&self, id: VariableId) -> Vec<(NodeId, Property)> {
         let links = self.elements.iter().flat_map(|(node, element)| element.links.iter().map(|link| (*node, link)));
         links.filter(|(_, (_, linked))| **linked == id).map(|(node, (property, _))| (node, *property)).collect()
     }

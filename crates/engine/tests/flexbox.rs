@@ -1,6 +1,7 @@
 //! Property test: random rows and columns resolve to the same boxes as Taffy, an independent
 //! implementation of CSS Flexbox.
 
+use layout_engine::constraint;
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Align, Document, Element, Extent, Justify, Layout};
 use layout_engine::lower::{FixedWidthShaper, lower};
@@ -52,10 +53,10 @@ pub fn random_container(random: &mut Random, element: &mut Element, style: &mut 
 pub fn random_children(
     random: &mut Random,
     document: &mut Document,
-    parent: u32,
+    parent: constraint::NodeId,
     depth: usize,
     tree: &mut TaffyTree<()>,
-    pairs: &mut Vec<(u32, NodeId)>,
+    pairs: &mut Vec<(constraint::NodeId, NodeId)>,
 ) -> Vec<NodeId> {
     let is_row = matches!(document.element(parent).layout, Layout::Row { .. });
     let mut nodes = vec![];
@@ -134,7 +135,7 @@ pub fn compare_with_css(smallest: f64, depth: usize) {
         let solution = solve(&problem, &plan, &mut State::new(&problem), Settings::REST);
         assert!(solution.converged, "seed {seed} did not converge");
         for (id, node) in pairs {
-            let edges = |id: u32| &solution.x[problem.index[&id] * 4..][..4];
+            let edges = |id: constraint::NodeId| &solution.x[problem.index[&id] * 4..][..4];
             let own = edges(id);
             let parent = edges(document.element(id).parent.expect("only children are compared"));
             let actual = [own[0] - parent[0], own[1] - parent[1], own[2] - own[0], own[3] - own[1]];

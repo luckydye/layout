@@ -438,7 +438,7 @@ pub fn element(ui: &mut Ui, session: &Session, mode: Mode, commands: &mut Vec<Co
                 controls::range(ui, "Height", false, resolved[1], &mut element.size[1]);
             });
             let is_free = element.size.iter().any(|extent| extent.preferred == Preferred::Any);
-            let is_constrained = session.document.constraints.iter().any(|c| c.rule.nodes().contains(&id));
+            let is_constrained = session.document.constraints.values().any(|c| c.rule.nodes().contains(&id));
             section("Constraints", is_free || is_constrained).show_unindented(ui, |ui| {
                 for (axis, name) in ["Width", "Height"].into_iter().enumerate() {
                     only_constraints(ui, name, resolved[axis], &mut element.size[axis]);
@@ -871,13 +871,13 @@ pub fn connect(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
 /// Authored constraints, limited to the selection if there is one.
 pub fn constraints(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
     let mut is_empty = true;
-    for (i, constraint) in session.document.constraints.iter().enumerate() {
+    for (id, constraint) in &session.document.constraints {
         let nodes = constraint.rule.nodes();
         if !session.selection.is_empty() && !nodes.iter().any(|node| session.selection.contains(node)) {
             continue;
         }
         is_empty = false;
-        ui.push_id(i, |ui| {
+        ui.push_id(id, |ui| {
             ui.label(session.describe(&constraint.rule));
             ui.horizontal(|ui| {
                 let mut edited = *constraint;
@@ -901,11 +901,11 @@ pub fn constraints(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) 
                         ui.add(DragValue::new(compliance).speed(0.02).range(0.001..=1e3));
                     }
                 }
-                ui.label(RichText::new(format!("force {:.1}", session.authored_force(i))).color(theme::MUTED));
+                ui.label(RichText::new(format!("force {:.1}", session.authored_force(*id))).color(theme::MUTED));
                 if ui.button("Remove").clicked() {
-                    commands.push(Command::RemoveConstraint(i));
+                    commands.push(Command::RemoveConstraint(*id));
                 } else if edited != *constraint {
-                    commands.push(Command::SetConstraint(i, edited));
+                    commands.push(Command::SetConstraint(*id, edited));
                 }
             });
         });

@@ -2,7 +2,7 @@
 
 use crate::text::{EguiShaper, Glyphs, app_fonts};
 use eframe::egui::Context;
-use layout_engine::constraint::{Anchor, Axis, Constraint, NodeId, Relation, Rule, Strength, anchor};
+use layout_engine::constraint::{Anchor, Axis, Constraint, ConstraintId, NodeId, Relation, Rule, Strength, anchor};
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Element, Extent, Hold, Layout, Material, Preferred, Style};
 use layout_engine::lower::{check, check_element, is_filled, lower_part, main_axis, relower};
@@ -127,8 +127,8 @@ pub enum Command {
     /// Like `MoveTo`, with the top left corner at this place on the canvas.
     DropAt(NodeId, Slot, [f64; 2]),
     Connect(Connection),
-    SetConstraint(usize, Constraint),
-    RemoveConstraint(usize),
+    SetConstraint(ConstraintId, Constraint),
+    RemoveConstraint(ConstraintId),
     AddVariable(Value),
     /// Makes a variable from the value of a property, and links the property to it.
     ExtractVariable(NodeId, Vec<Property>),
@@ -416,11 +416,15 @@ impl Session {
                         false
                     });
                 }
-                self.document.constraints.extend(rules.into_iter().map(|rule| Constraint { rule, strength }));
+                for rule in rules {
+                    self.document.constrain(Constraint { rule, strength });
+                }
             }
-            Command::SetConstraint(index, constraint) => self.document.constraints[index] = constraint,
-            Command::RemoveConstraint(index) => {
-                self.document.constraints.remove(index);
+            Command::SetConstraint(id, constraint) => {
+                self.document.constraints.insert(id, constraint);
+            }
+            Command::RemoveConstraint(id) => {
+                self.document.constraints.remove(&id);
             }
             Command::AddVariable(value) => {
                 self.add_variable(value);
@@ -439,15 +443,24 @@ impl Session {
             Command::SetAnimated(is_animated) => self.is_animated = is_animated,
             Command::Undo => {
                 if let Some(document) = self.undo.pop() {
-                    self.redo.push(std::mem::replace(&mut self.document, document));
+                    let undone = self.restore(document);
+                    self.redo.push(undone);
                 }
             }
             Command::Redo => {
                 if let Some(document) = self.redo.pop() {
-                    self.undo.push(std::mem::replace(&mut self.document, document));
+                    let redone = self.restore(document);
+                    self.undo.push(redone);
                 }
             }
         }
+    }
+
+    /// Goes to another version of the document and returns the current one. Ids that were handed out
+    /// since then are not used again.
+    pub fn restore(&mut self, document: Document) -> Document {
+        let ids = self.document.ids;
+        std::mem::replace(&mut self.document, Document { ids, ..document })
     }
 
     pub fn add_variable(&mut self, value: Value) -> VariableId {
@@ -464,7 +477,7 @@ impl Session {
             None => Some(*id),
         });
         let parent = parent.flatten();
-        let mut element = Element::new(&format!("Box {}", self.document.next_id));
+        let mut element = Element::new(&format!("Box {}", self.document.ids.next));
         element.size = [Extent::px(120.0), Extent::px(80.0)];
         element.position = [24.0; 2];
         element.style = Style { fill: SAND, radius: 8.0, ..Style::NONE };
@@ -477,7 +490,7 @@ impl Session {
         let ids = outermost(&self.document, &self.document.roots, &self.selection);
         let copied: HashSet<NodeId> = ids.iter().flat_map(|id| self.document.subtree(*id)).collect();
         let constrained: BTreeSet<NodeId> =
-            self.document.constraints.iter().flat_map(|constraint| constraint.rule.nodes()).collect();
+            self.document.constraints.values().flat_map(|constraint| constraint.rule.nodes()).collect();
         let mut document = self.document.clone();
         for id in constrained.into_iter().filter(|id| copied.contains(id)) {
             self.unbind(&mut document, id, |node| !copied.contains(node));
@@ -542,7 +555,7 @@ impl Session {
     /// the solved one.
     pub fn unbind(&self, document: &mut Document, id: NodeId, is_left_behind: impl Fn(&NodeId) -> bool) {
         let count = document.constraints.len();
-        document.constraints.retain(|constraint| {
+        document.constraints.retain(|_, constraint| {
             let nodes = constraint.rule.nodes();
             !nodes.contains(&id) || !nodes.iter().any(&is_left_behind)
         });
@@ -553,7 +566,7 @@ impl Session {
         let origin = document.element(id).parent.map_or([0.0; 4], |parent| self.rect(parent));
         document.element_mut(id).position = [0, 1].map(|axis| (rect[axis] - origin[axis]).round());
         for axis in Axis::BOTH {
-            let follows_ratio = document.constraints.iter().any(|constraint| {
+            let follows_ratio = document.constraints.values().any(|constraint| {
                 matches!(constraint.rule, Rule::Proportion { a, .. } if a == (id, axis))
             });
             let size = self.extent(id, axis).round();
@@ -1120,12 +1133,12 @@ impl Session {
     }
 
     /// The same for a constraint of the document.
-    pub fn authored_force(&self, index: usize) -> f64 {
+    pub fn authored_force(&self, id: ConstraintId) -> f64 {
         let constraints = &self.document.constraints;
         let key = |constraint: &Constraint| self.parts.key_of(&self.document, constraint.rule.nodes()[0]);
-        let own = key(&constraints[index]);
+        let own = key(&constraints[&id]);
         // Parts keep their constraints in the order of the document.
-        let rank = constraints[..index].iter().filter(|constraint| key(constraint) == own).count();
+        let rank = constraints.range(..id).filter(|(_, constraint)| key(constraint) == own).count();
         let part = &self.parts.parts[&own];
         self.force_of(part, part.lowered.generated + rank)
     }

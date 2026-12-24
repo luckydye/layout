@@ -1,6 +1,8 @@
 //! The constraint graph vocabulary. Every layout mode is expressed in these rules.
 
-pub type NodeId = u32;
+/// Unique across peers, see `Ids`.
+pub type NodeId = u64;
+pub type ConstraintId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
