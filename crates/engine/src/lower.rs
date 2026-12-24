@@ -513,7 +513,7 @@ pub fn follows_content(document: &Document, element: &Element, axis: Axis) -> bo
     match &parent.layout {
         Layout::Grid { columns, rows, .. } => {
             let tracks = if axis == Axis::X { columns } else { rows };
-            tracks.iter().any(|track| *track == Track::Content)
+            tracks.contains(&Track::Content)
         }
         _ => is_hugging(document, parent, axis),
     }

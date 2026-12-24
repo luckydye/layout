@@ -2,6 +2,9 @@
 name = "layout-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Constraint layout engine with a reference solver. No rendering, windowing or GPU dependency."
 
 [dev-dependencies]
 taffy = "0.15"

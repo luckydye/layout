@@ -5,6 +5,8 @@ members = ["crates/engine", "crates/gpu", "crates/playground"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/luckydye/layout"
 
 [profile.dev]
 opt-level = 2

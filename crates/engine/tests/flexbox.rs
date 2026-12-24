@@ -69,8 +69,6 @@ pub fn random_children(
         element.size = size.map(Extent::px);
         element.size[main] = Extent::px(size[main]).bounded(min, max);
         element.material.expansion = grow;
-        // CSS weighs shrinking by the base size.
-        element.material.compliance = shrink * size[main];
         let mut style = Style {
             size: Size { width: Dimension::length(size[0] as f32), height: Dimension::length(size[1] as f32) },
             flex_grow: grow as f32,
@@ -84,6 +82,8 @@ pub fn random_children(
             (style.min_size.height, style.max_size.height) = (low, high);
         }
         random_container(random, &mut element, &mut style);
+        // CSS weighs shrinking by the base size without padding.
+        element.material.compliance = shrink * (size[main] - 2.0 * element.padding).max(0.0);
         let id = document.add(Some(parent), element);
         let children =
             if depth > 0 { random_children(random, document, id, depth - 1, tree, pairs) } else { vec![] };
