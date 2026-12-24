@@ -2,7 +2,7 @@
 
 pub type NodeId = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Axis {
     X = 0,
     Y = 1,

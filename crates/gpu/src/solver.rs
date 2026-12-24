@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use layout_engine::cpu::Step;
-use layout_engine::plan::Plan;
+use layout_engine::plan::{Entry, Plan};
 use layout_engine::problem::{NONE, Problem, Row};
 use std::ops::Range;
 use wgpu::util::DeviceExt;
@@ -171,7 +171,10 @@ pub struct Pipelines {
 
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Pipelines {
-        let module = device.create_shader_module(wgpu::include_wgsl!("solver.wgsl"));
+        let source = wgpu::include_wgsl!("solver.wgsl");
+        // SAFETY: every index comes from the plan and problem that sized the buffers, every loop has a
+        // bound, and nothing divides integers. The checks would take a fifth of the solve.
+        let module = unsafe { device.create_shader_module_trusted(source, wgpu::ShaderRuntimeChecks::unchecked()) };
         let entries: Vec<_> = (0..10)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -284,6 +287,13 @@ pub fn resting_bodies(problem: &Problem, x: &[f64]) -> Vec<Body> {
         .collect()
 }
 
+/// Appends a table and returns where it starts.
+pub fn append(tape: &mut Vec<u32>, words: impl Iterator<Item = u32>) -> u32 {
+    let at = tape.len() as u32;
+    tape.extend(words);
+    at
+}
+
 impl GpuSolver {
     pub fn new(
         device: &wgpu::Device,
@@ -298,17 +308,15 @@ impl GpuSolver {
         let inverses_at = plan.entries.len();
         let sums_at = inverses_at + variables;
 
-        let mut tape: Vec<u32> = vec![];
-        for entry in &plan.entries {
-            let ranges = [&entry.assembly, &entry.updates, &entry.partials];
-            tape.extend(ranges.iter().flat_map(|range| [range.start as u32, range.end as u32]));
-            tape.extend([entry.variable.unwrap_or(NONE), entry.is_force as u32, entry.island]);
-        }
-        let mut append = |words: &mut dyn Iterator<Item = u32>| {
-            let at = tape.len() as u32;
-            tape.extend(words);
-            at
-        };
+        let mut tape: Vec<u32> = plan
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                let Entry { island, assembly: a, updates: u, partials: p, variable, is_force } = entry;
+                let [a, u, p] = [a, u, p].map(|range| [range.start as u32, range.end as u32]);
+                [a[0], a[1], u[0], u[1], p[0], p[1], variable.unwrap_or(NONE), *is_force as u32, *island]
+            })
+            .collect();
         let inverse_of = |pivot: u32| {
             let variable = plan.entries[pivot as usize].variable.expect("pivots are diagonal entries");
             inverses_at as u32 + variable
@@ -341,32 +349,33 @@ impl GpuSolver {
             variables: variables as u32,
             islands: plan.islands.len() as u32,
             zero: 0,
-            assembly_at: append(&mut plan.assembly.iter().flat_map(|a| {
+            assembly_at: append(&mut tape, plan.assembly.iter().flat_map(|a| {
                 let [high, low] = widen(a.coefficient).map(f32::to_bits);
                 [a.row, high, low]
             })),
-            updates_at: append(&mut plan.updates.iter().flat_map(|[l, r, pivot]| [*l, *r, inverse_of(*pivot)])),
-            partials_at: append(&mut plan.partials.iter().copied()),
+            updates_at: append(&mut tape, plan.updates.iter().flat_map(|[l, r, pivot]| [*l, *r, inverse_of(*pivot)])),
+            partials_at: append(&mut tape, plan.partials.iter().copied()),
             substitutions_at: append(
-                &mut plan
+                &mut tape,
+                plan
                     .substitutions
                     .iter()
                     .flat_map(|s| [s.variable, s.force, s.terms.start as u32, s.terms.end as u32]),
             ),
-            terms_at: append(&mut plan.terms.iter().flatten().copied()),
-            chunks_at: append(&mut plan.chunks.iter().flat_map(|c| {
+            terms_at: append(&mut tape, plan.terms.iter().flatten().copied()),
+            chunks_at: append(&mut tape, plan.chunks.iter().flat_map(|c| {
                 let [rows, variables] = [&c.rows, &c.variables].map(|range| [range.start as u32, range.end as u32]);
                 [c.island, rows[0], rows[1], variables[0], variables[1]]
             })),
-            row_order_at: append(&mut plan.row_order.iter().copied()),
-            variable_order_at: append(&mut plan.variable_order.iter().copied()),
-            islands_at: append(&mut island_words.into_iter()),
-            levels_at: append(&mut levels.iter().flat_map(|level| [level.start as u32, level.end as u32])),
-            flow_order_at: append(&mut plan.flow_order.iter().copied()),
-            awake_at: append(&mut plan.islands.iter().map(|_| 0)),
+            row_order_at: append(&mut tape, plan.row_order.iter().copied()),
+            variable_order_at: append(&mut tape, plan.variable_order.iter().copied()),
+            islands_at: append(&mut tape, island_words.into_iter()),
+            levels_at: append(&mut tape, levels.iter().flat_map(|level| [level.start as u32, level.end as u32])),
+            flow_order_at: append(&mut tape, plan.flow_order.iter().copied()),
+            awake_at: append(&mut tape, plan.islands.iter().map(|_| 0)),
             max_steps: settings.max_steps as u32,
-            row_island_at: append(&mut plan.row_island.iter().copied()),
-            variable_island_at: append(&mut plan.variable_island.iter().copied()),
+            row_island_at: append(&mut tape, plan.row_island.iter().copied()),
+            variable_island_at: append(&mut tape, plan.variable_island.iter().copied()),
             items_at,
             inverses_at: inverses_at as u32,
             sums_at: sums_at as u32,
@@ -404,7 +413,6 @@ impl GpuSolver {
         schedule_phase(Phase::Advance, 0, 1);
 
         let bodies = resting_bodies(problem, x);
-        let states = vec![RowState::zeroed(); rows];
 
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let upload = |label, contents: &[u8], usage| {
@@ -425,7 +433,7 @@ impl GpuSolver {
             upload("config", bytes_of(&config), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let uploaded_rows = gpu_rows(&problem.rows, config.softening);
         let rows_buffer = upload("rows", cast_slice(&uploaded_rows), storage);
-        let row_states = upload("row states", cast_slice(&states), storage);
+        let row_states = reserve("row states", rows * size_of::<RowState>());
         let plan_buffer = upload("plan", cast_slice(&tape), storage);
         let values = reserve("factor", (sums_at + chunks * SUMS) * size_of::<Wide>());
         let bodies = upload("geometry", cast_slice(&bodies), storage);

@@ -1,6 +1,7 @@
 //! Compares both solvers: `cargo run --release --example convergence [scene name]`
 
 use layout_engine::cpu::{Settings, State, solve};
+use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::scenes;
@@ -24,16 +25,18 @@ fn main() {
 
     let filter = std::env::args().nth(1).unwrap_or_default();
     for (name, document) in scenes().into_iter().filter(|(name, _)| name.contains(&filter)) {
-        let problem = lower(&document, &FixedWidthShaper).problem;
+        let lowered = lower(&document, &FixedWidthShaper);
+        let start_at = estimate(&document, &lowered);
+        let problem = lowered.problem;
         let start = Instant::now();
         let plan = Plan::new(&problem);
         let planning = start.elapsed();
 
         let start = Instant::now();
-        let reference = solve(&problem, &plan, &mut State::new(&problem), Settings::REST);
+        let reference = solve(&problem, &plan, &mut State::at(&problem, start_at.clone()), Settings::REST);
         let cpu_time = start.elapsed();
 
-        let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &problem.initial);
+        let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &start_at);
         let start = Instant::now();
         let report = solver.solve(&device, &queue, &pipelines);
         let gpu_time = start.elapsed();

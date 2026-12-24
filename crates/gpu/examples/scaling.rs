@@ -1,8 +1,9 @@
 //! Solve time against element count: `cargo run --release --example scaling -- board 1000`
-//! Solves from nothing, then after resizing one root by 10 px, then after resizing all of them.
+//! Solves from the estimate, then after resizing one root by 10 px, then after resizing all of them.
 
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Preferred};
+use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower, relower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::{board, chain};
@@ -41,8 +42,9 @@ fn main() {
     let (lower_ms, mut lowered) = milliseconds(|| lower(&document, &FixedWidthShaper));
     let problem = lowered.problem.clone();
     let (plan_ms, plan) = milliseconds(|| Plan::new(&problem));
-    let mut state = State::new(&problem);
-    let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &problem.initial);
+    let start_at = estimate(&document, &lowered);
+    let mut state = State::at(&problem, start_at.clone());
+    let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &start_at);
     // The first submission waits for shader compilation and uploads.
     solver.read_geometry(&device, &queue);
     println!("{kind} {count}: {} elements, {} rows, {} levels, plan {plan_ms:.0} ms", document.elements.len(), problem.rows.len(), plan.depth());

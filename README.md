@@ -45,9 +45,12 @@ In Design, drag the marks in gaps and padding on the canvas to change them.
 3. `engine/problem` turns each constraint into linear rows with a compliance (how soft it is) and a
    force limit (when it gives way). The layout is where all forces balance.
 4. `engine/plan` schedules a sparse factorisation in parallel levels. It depends on structure only,
-   so dragging and resizing reuse it.
+   so dragging and resizing reuse it. Small islands of equal structure, such as cards on a board, are
+   planned once.
 5. `engine/cpu` is the reference solver in double precision. `gpu/solver` runs the same plan in WGSL,
    with pairs of f32 because WebGPU has no f64.
+   A new document starts from `engine/estimate`, a rough layout in two passes over the tree. It does
+   not decide the result, but saves most of the steps.
    Parts of a document that share no constraint are islands: each finds its own step length, stops
    on its own and sleeps until an edit touches it. Small islands are solved from start to finish in
    one workgroup, without waiting for the rest.

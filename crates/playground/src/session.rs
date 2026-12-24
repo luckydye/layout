@@ -5,6 +5,7 @@ use eframe::egui::Context;
 use layout_engine::constraint::{Anchor, Axis, Constraint, NodeId, Relation, Rule, Strength, anchor};
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Element, Extent, Layout, Material, Preferred, Style};
+use layout_engine::estimate::estimate;
 use layout_engine::lower::{Lowered, check, check_element, is_filled, lower, main_axis, relower};
 use layout_engine::plan::Plan;
 use layout_engine::problem::NONE;
@@ -155,7 +156,7 @@ impl Session {
         let document = scenes.swap_remove(0).1;
         let lowered = lower(&document, &EguiShaper(ctx));
         let plan = Plan::new(&lowered.problem);
-        let state = State::new(&lowered.problem);
+        let state = State::at(&lowered.problem, estimate(&document, &lowered));
         let solver = GpuSolver::new(&gpu.device, &gpu.solver, &lowered.problem, &plan, Settings::REST, &state.x);
         let items = render_graph(&document, &lowered);
         let (scene, owners) = make_scene(ctx, &gpu, &solver, &items, &lowered, glyph_scale);
@@ -192,6 +193,7 @@ impl Session {
     /// Applies commands and advances the layout. `press` identifies the current pointer press.
     pub fn update(&mut self, ctx: &Context, commands: Vec<Command>, press: Option<f64>, glyph_scale: f32) {
         let mut has_changed = false;
+        let mut is_new_scene = false;
         let mut edited = vec![];
         for command in commands {
             // Dragging sends one of these per frame, so it avoids work on the whole document.
@@ -203,6 +205,7 @@ impl Session {
             }
             let before = self.document.clone();
             let is_history = matches!(command, Command::Undo | Command::Redo);
+            is_new_scene |= matches!(command, Command::LoadScene(_));
             self.apply(command);
             if self.document == before {
                 continue;
@@ -224,6 +227,10 @@ impl Session {
         }
         if has_changed {
             self.selection.retain(|id| self.document.elements.contains_key(id));
+            if is_new_scene {
+                // Its elements have nothing to do with the old ones that had the same ids.
+                self.lowered = Lowered::default();
+            }
             self.rebuild(ctx);
         } else {
             for (id, _) in &edited {
@@ -447,9 +454,9 @@ impl Session {
             self.solver.update(&self.gpu.queue, &lowered.problem, &[rows]);
         } else {
             self.plan = Plan::new(&lowered.problem);
-            let mut state = State::new(&lowered.problem);
+            let mut state = State::at(&lowered.problem, estimate(&self.document, &lowered));
             for (id, node) in &lowered.problem.index {
-                // Generated guides change meaning when the structure does.
+                // Elements stay where they are. Generated guides change meaning with the structure.
                 let is_element = self.document.elements.contains_key(id);
                 if let Some(old) = self.lowered.problem.index.get(id).filter(|_| is_element) {
                     let old = &self.state.x[old * 4..old * 4 + 4];

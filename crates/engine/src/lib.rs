@@ -6,6 +6,7 @@
 pub mod constraint;
 pub mod cpu;
 pub mod document;
+pub mod estimate;
 pub mod lower;
 pub mod plan;
 pub mod problem;

@@ -1,6 +1,8 @@
-//! Every example scene resolves to the same geometry on the GPU and in the reference solver.
+//! Every example scene resolves to the same geometry on the GPU and in the reference solver, although
+//! the GPU starts from the estimate and the reference from nothing.
 
 use layout_engine::cpu::{Settings, State, solve};
+use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::scenes;
@@ -13,12 +15,14 @@ fn gpu_matches_reference() {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("a GPU device");
     let pipelines = Pipelines::new(&device);
     for (name, document) in scenes() {
-        let problem = lower(&document, &FixedWidthShaper).problem;
+        let lowered = lower(&document, &FixedWidthShaper);
+        let start = estimate(&document, &lowered);
+        let problem = lowered.problem;
         let plan = Plan::new(&problem);
         let reference = solve(&problem, &plan, &mut State::new(&problem), Settings::REST);
         assert!(reference.converged, "{name}: the reference did not converge");
 
-        let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &problem.initial);
+        let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &start);
         let report = solver.solve(&device, &queue, &pipelines);
         assert!(report.converged, "{name}: the GPU did not converge");
         let geometry = solver.read_geometry(&device, &queue);

@@ -4,12 +4,12 @@
 //! many variables are eliminated at once; everything inside one level is independent, so a chain of
 //! n elements needs about log(n) levels. The plan depends on structure only, never on values.
 
-use crate::problem::{NONE, Problem};
+use crate::problem::{NONE, Problem, Row};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 /// Sums longer than this are split into partial sums that run in parallel.
-pub const LONGEST_SUM: usize = 64;
+pub const LONGEST_SUM: usize = 12;
 /// Fewest rows or variables per chunk. Large islands use larger chunks to keep their number low.
 pub const SMALLEST_CHUNK: usize = 128;
 
@@ -93,15 +93,19 @@ pub struct Plan {
     pub substitution_levels: Vec<Range<usize>>,
 }
 
-/// Eliminates independent low-degree variables in rounds. Returns `(variable, level, later neighbours)`.
-pub fn eliminate(problem: &Problem) -> Vec<(u32, usize, Vec<u32>)> {
-    let count = problem.initial.len();
+pub fn first_variable(row: &Row) -> u32 {
+    active_terms(row).next().expect("a row measures something").0
+}
+
+/// Eliminates independent low-degree variables in rounds. Returns `(variable, level, later neighbours)`,
+/// with variables renumbered by `local` to `0..count`.
+pub fn eliminate(problem: &Problem, rows: &[u32], local: &[u32], count: usize) -> Vec<(u32, usize, Vec<u32>)> {
     let mut neighbours = vec![BTreeSet::new(); count];
-    for row in &problem.rows {
-        for (a, _) in active_terms(&row.variables, &row.coefficients) {
-            for (b, _) in active_terms(&row.variables, &row.coefficients) {
+    for row in rows.iter().map(|r| &problem.rows[*r as usize]) {
+        for (a, _) in active_terms(row) {
+            for (b, _) in active_terms(row) {
                 if a != b {
-                    neighbours[a as usize].insert(b);
+                    neighbours[local[a as usize] as usize].insert(local[b as usize]);
                 }
             }
         }
@@ -158,13 +162,11 @@ pub fn find_islands(problem: &Problem) -> (Vec<u32>, usize) {
         parents[a as usize] = b;
     };
     for row in &problem.rows {
-        let terms = active_terms(&row.variables, &row.coefficients);
-        for (v, _) in &terms {
-            join(terms[0].0, *v);
+        for (v, _) in active_terms(row) {
+            join(first_variable(row), v);
         }
         if row.alternatives != NONE {
-            let first = &problem.rows[row.alternatives as usize];
-            join(terms[0].0, active_terms(&first.variables, &first.coefficients)[0].0);
+            join(first_variable(row), first_variable(&problem.rows[row.alternatives as usize]));
         }
     }
     for flow in &problem.flows {
@@ -203,8 +205,33 @@ pub fn group_by_island(owners: &[u32], count: usize) -> (Vec<u32>, Vec<usize>) {
     (order, starts)
 }
 
-pub fn active_terms(variables: &[u32; 4], coefficients: &[f64; 4]) -> Vec<(u32, f64)> {
-    (0..4).filter(|i| coefficients[*i] != 0.0).map(|i| (variables[i], coefficients[i])).collect()
+pub fn active_terms(row: &Row) -> impl Iterator<Item = (u32, f64)> + Clone + use<> {
+    std::iter::zip(row.variables, row.coefficients).filter(|(_, coefficient)| *coefficient != 0.0)
+}
+
+/// Everything the schedule of an island depends on. Islands with equal shapes differ only in numbering.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    pub variables: usize,
+    /// Variables, bits of the coefficients and first alternative of every row, counted from the island's first.
+    pub rows: Vec<([u32; 4], [u32; 4], u32)>,
+}
+
+pub fn shape_of(row: &Row, local_rows: &[u32], local_variables: &[u32]) -> ([u32; 4], [u32; 4], u32) {
+    let variable = |i: usize| if row.coefficients[i] == 0.0 { NONE } else { local_variables[row.variables[i] as usize] };
+    let alternatives = if row.alternatives == NONE { NONE } else { local_rows[row.alternatives as usize] };
+    (std::array::from_fn(variable), row.coefficients.map(|c| (c as f32).to_bits()), alternatives)
+}
+
+/// How much of each table of a plan is filled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extents {
+    pub entries: usize,
+    pub partials: usize,
+    pub assembly: usize,
+    pub updates: usize,
+    pub substitutions: usize,
+    pub terms: usize,
 }
 
 impl Plan {
@@ -213,7 +240,7 @@ impl Plan {
         let row_island: Vec<u32> = problem
             .rows
             .iter()
-            .map(|row| variable_island[active_terms(&row.variables, &row.coefficients)[0].0 as usize])
+            .map(|row| variable_island[first_variable(row) as usize])
             .collect();
         let (row_order, row_starts) = group_by_island(&row_island, island_count);
         let (variable_order, variable_starts) = group_by_island(&variable_island, island_count);
@@ -241,44 +268,148 @@ impl Plan {
             });
         }
 
+        // Numbers within the island, or within all islands that are not compact.
+        let mut local_rows = vec![0; problem.rows.len()];
+        let mut local_variables = vec![0; problem.initial.len()];
+        let (mut wide_rows, mut wide_variables) = (vec![], vec![]);
+        for island in &plan.islands {
+            let (rows, variables) = (&plan.row_order[island.rows.clone()], &plan.variable_order[island.variables.clone()]);
+            let (first_row, first_variable) = if island.is_compact { (0, 0) } else { (wide_rows.len(), wide_variables.len()) };
+            (first_row as u32..).zip(rows).for_each(|(i, row)| local_rows[*row as usize] = i);
+            (first_variable as u32..).zip(variables).for_each(|(i, v)| local_variables[*v as usize] = i);
+            if !island.is_compact {
+                wide_rows.extend_from_slice(rows);
+                wide_variables.extend_from_slice(variables);
+            }
+        }
+
         // Compact islands are contiguous, all others are interleaved level by level.
-        let mut order = eliminate(problem);
-        let group_of = |v: u32, level: usize| {
-            let island = plan.variable_island[v as usize];
-            if plan.islands[island as usize].is_compact { (Some(island), level) } else { (None, level) }
-        };
-        let mut groups: Vec<_> = order.iter().map(|(v, level, _)| group_of(*v, *level)).collect();
-        order.sort_by_key(|(v, level, _)| (group_of(*v, *level), *v));
-        groups.sort();
-        let groups: Vec<(Option<u32>, usize)> = groups.chunk_by(|a, b| a == b).map(|run| (run[0].0, run.len())).collect();
+        (plan.factor_levels, plan.substitution_levels) =
+            plan.schedule(problem, &wide_rows, &wide_variables, &local_variables);
+        let mut planned: HashMap<Shape, (usize, Range<Extents>)> = HashMap::new();
+        for i in (0..island_count).filter(|i| row_starts[i + 1] - row_starts[*i] <= COMPACT_ROWS) {
+            let rows = plan.row_order[plan.islands[i].rows.clone()].to_vec();
+            let variables = plan.variable_order[plan.islands[i].variables.clone()].to_vec();
+            let shape = Shape {
+                variables: variables.len(),
+                rows: rows.iter().map(|r| shape_of(&problem.rows[*r as usize], &local_rows, &local_variables)).collect(),
+            };
+            if let Some((source, tables)) = planned.get(&shape) {
+                plan.repeat(*source, tables.clone(), i, &local_rows, &local_variables);
+                continue;
+            }
+            let start = plan.extents();
+            let (factor, substitution) = plan.schedule(problem, &rows, &variables, &local_variables);
+            (plan.islands[i].factor_levels, plan.islands[i].substitution_levels) = (factor, substitution);
+            planned.insert(shape, (i, start..plan.extents()));
+        }
+        plan
+    }
+
+    pub fn extents(&self) -> Extents {
+        Extents {
+            entries: self.entries.len(),
+            partials: self.partials.len(),
+            assembly: self.assembly.len(),
+            updates: self.updates.len(),
+            substitutions: self.substitutions.len(),
+            terms: self.terms.len(),
+        }
+    }
+
+    /// Appends the schedule of the compact island `source`, found in `tables`, for `target` of the same shape.
+    pub fn repeat(
+        &mut self,
+        source: usize,
+        tables: Range<Extents>,
+        target: usize,
+        local_rows: &[u32],
+        local_variables: &[u32],
+    ) {
+        let (from, to, end) = (tables.start, self.extents(), tables.end);
+        let shift = |range: &Range<usize>, from: usize, to: usize| range.start - from + to..range.end - from + to;
+        let entry_at = |entry: u32| (entry as usize - from.entries + to.entries) as u32;
+        let (first_row, first_variable) = (self.islands[target].rows.start, self.islands[target].variables.start);
+        let (row_order, variable_order) = (&self.row_order, &self.variable_order);
+        let row_at = |row: u32| row_order[first_row + local_rows[row as usize] as usize];
+        let variable_at = |v: u32| variable_order[first_variable + local_variables[v as usize] as usize];
+
+        for i in from.entries..end.entries {
+            let entry = &self.entries[i];
+            self.entries.push(Entry {
+                island: target as u32,
+                partials: shift(&entry.partials, from.partials, to.partials),
+                assembly: shift(&entry.assembly, from.assembly, to.assembly),
+                updates: shift(&entry.updates, from.updates, to.updates),
+                variable: entry.variable.map(variable_at),
+                is_force: entry.is_force,
+            });
+        }
+        for i in from.substitutions..end.substitutions {
+            let substitution = &self.substitutions[i];
+            self.substitutions.push(Substitution {
+                variable: variable_at(substitution.variable),
+                diagonal: entry_at(substitution.diagonal),
+                force: entry_at(substitution.force),
+                terms: shift(&substitution.terms, from.terms, to.terms),
+            });
+        }
+        self.partials.extend_from_within(from.partials..end.partials);
+        self.partials[to.partials..].iter_mut().for_each(|entry| *entry = entry_at(*entry));
+        self.assembly.extend_from_within(from.assembly..end.assembly);
+        self.assembly[to.assembly..].iter_mut().for_each(|a| a.row = row_at(a.row));
+        self.updates.extend_from_within(from.updates..end.updates);
+        self.updates[to.updates..].iter_mut().flatten().for_each(|entry| *entry = entry_at(*entry));
+        self.terms.extend_from_within(from.terms..end.terms);
+        self.terms[to.terms..].iter_mut().for_each(|[entry, v]| (*entry, *v) = (entry_at(*entry), variable_at(*v)));
+
+        let shift_all = |levels: &[Range<usize>], from, to| levels.iter().map(|level| shift(level, from, to)).collect();
+        let factor = shift_all(&self.islands[source].factor_levels, from.entries, to.entries);
+        let substitution = shift_all(&self.islands[source].substitution_levels, from.substitutions, to.substitutions);
+        (self.islands[target].factor_levels, self.islands[target].substitution_levels) = (factor, substitution);
+    }
+
+    /// Appends the schedule for these rows and variables, and returns its factor and substitution levels.
+    /// `local` holds the position of each variable in `names`.
+    pub fn schedule(
+        &mut self,
+        problem: &Problem,
+        rows: &[u32],
+        names: &[u32],
+        local: &[u32],
+    ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let first_update = self.updates.len();
+        let (mut factor_levels, mut substitution_levels) = (vec![], vec![]);
+        let order = eliminate(problem, rows, local, names.len());
         let mut rank = vec![0; order.len()];
         for (position, (v, _, _)) in order.iter().enumerate() {
             rank[*v as usize] = position;
         }
 
         // Columns are contiguous: diagonal, right-hand side, then the later neighbours.
-        let mut lookup = HashMap::new();
         let mut diagonal = vec![0u32; order.len()];
         let mut variables = vec![];
         for (v, _, later) in &order {
             diagonal[*v as usize] = variables.len() as u32;
-            variables.extend([(Some(*v), false), (Some(*v), true)]);
-            for n in later {
-                lookup.insert((*n, *v), variables.len() as u32);
-                variables.push((None, false));
-            }
+            let name = Some(names[*v as usize]);
+            variables.extend([(name, false), (name, true)]);
+            variables.extend(later.iter().map(|_| (None, false)));
         }
+        let entry_of = |later: u32, v: u32| {
+            let place = order[rank[v as usize]].2.binary_search(&later).expect("neighbours have an entry");
+            diagonal[v as usize] + 2 + place as u32
+        };
 
         let mut assembly = vec![vec![]; variables.len()];
-        for (r, row) in problem.rows.iter().enumerate() {
-            let terms = active_terms(&row.variables, &row.coefficients);
-            for (a, ca) in &terms {
-                let row = r as u32;
-                assembly[diagonal[*a as usize] as usize + 1].push(Assembly { row, coefficient: *ca });
-                for (b, cb) in &terms {
-                    let entry = match rank[*a as usize].cmp(&rank[*b as usize]) {
-                        std::cmp::Ordering::Equal => diagonal[*a as usize],
-                        std::cmp::Ordering::Greater => lookup[&(*a, *b)],
+        for row in rows {
+            let terms = active_terms(&problem.rows[*row as usize]).map(|(v, coefficient)| (local[v as usize], coefficient));
+            for (a, ca) in terms.clone() {
+                let row = *row;
+                assembly[diagonal[a as usize] as usize + 1].push(Assembly { row, coefficient: ca });
+                for (b, cb) in terms.clone() {
+                    let entry = match rank[a as usize].cmp(&rank[b as usize]) {
+                        std::cmp::Ordering::Equal => diagonal[a as usize],
+                        std::cmp::Ordering::Greater => entry_of(a, b),
                         std::cmp::Ordering::Less => continue,
                     };
                     assembly[entry as usize].push(Assembly { row, coefficient: ca * cb });
@@ -290,11 +421,11 @@ impl Plan {
         for (v, _, later) in &order {
             let pivot = diagonal[*v as usize];
             for a in later {
-                let left = lookup[&(*a, *v)];
+                let left = entry_of(*a, *v);
                 updates[diagonal[*a as usize] as usize].push([left, left, pivot]);
                 updates[diagonal[*a as usize] as usize + 1].push([pivot + 1, left, pivot]);
                 for b in later.iter().filter(|b| rank[**b as usize] < rank[*a as usize]) {
-                    updates[lookup[&(*a, *b)] as usize].push([left, lookup[&(*b, *v)], pivot]);
+                    updates[entry_of(*a, *b) as usize].push([left, entry_of(*b, *v), pivot]);
                 }
             }
         }
@@ -302,16 +433,12 @@ impl Plan {
         // Entries move behind the partial sums they need, so references are renumbered at the end.
         let mut position = vec![0u32; variables.len()];
         let mut column = 0;
-        let mut remaining = &order[..];
-        for (compact, length) in &groups {
-            let (group, rest) = remaining.split_at(*length);
-            remaining = rest;
-            let mut levels = vec![];
-            let owners = group.iter().flat_map(|(v, _, later)| std::iter::repeat_n(*v, later.len() + 2));
+        for group in order.chunk_by(|a, b| a.1 == b.1) {
+            let owners = group.iter().flat_map(|(v, _, later)| std::iter::repeat_n(names[*v as usize], later.len() + 2));
             let mut waiting = vec![];
             let mut leaves = vec![];
             for (old, owner) in (column..).zip(owners) {
-                let island = plan.variable_island[owner as usize];
+                let island = self.variable_island[owner as usize];
                 let (assembly, updates) = (std::mem::take(&mut assembly[old]), std::mem::take(&mut updates[old]));
                 let is_long = assembly.len().max(updates.len()) > LONGEST_SUM;
                 let mut parts = vec![];
@@ -330,64 +457,53 @@ impl Plan {
                 column += 1;
             }
             if !leaves.is_empty() {
-                let start = plan.entries.len();
+                let start = self.entries.len();
                 for (island, assembly, updates, is_force) in leaves {
-                    plan.push_entry(island, assembly, updates, &[], None, is_force);
+                    self.push_entry(island, assembly, updates, &[], None, is_force);
                 }
-                levels.push(start..plan.entries.len());
+                factor_levels.push(start..self.entries.len());
                 for (.., parts) in &mut waiting {
                     parts.iter_mut().for_each(|part| *part += start);
                 }
                 while waiting.iter().any(|(.., parts)| parts.len() > LONGEST_SUM) {
-                    let start = plan.entries.len();
+                    let start = self.entries.len();
                     for (_, island, _, _, parts) in waiting.iter_mut().filter(|(.., parts)| parts.len() > LONGEST_SUM) {
                         let groups = std::mem::take(parts);
                         for group in groups.chunks(LONGEST_SUM) {
-                            parts.push(plan.entries.len());
-                            plan.push_entry(*island, vec![], vec![], group, None, false);
+                            parts.push(self.entries.len());
+                            self.push_entry(*island, vec![], vec![], group, None, false);
                         }
                     }
-                    levels.push(start..plan.entries.len());
+                    factor_levels.push(start..self.entries.len());
                 }
             }
-            let start = plan.entries.len();
+            let start = self.entries.len();
             for (old, island, assembly, updates, parts) in waiting {
-                position[old] = plan.entries.len() as u32;
+                position[old] = self.entries.len() as u32;
                 let (variable, is_force) = variables[old];
-                plan.push_entry(island, assembly, updates, &parts, variable, is_force);
+                self.push_entry(island, assembly, updates, &parts, variable, is_force);
             }
-            levels.push(start..plan.entries.len());
-            match compact {
-                Some(island) => plan.islands[*island as usize].factor_levels.extend(levels),
-                None => plan.factor_levels.extend(levels),
-            }
+            factor_levels.push(start..self.entries.len());
         }
-        for entry in plan.updates.iter_mut().flatten() {
+        for entry in self.updates[first_update..].iter_mut().flatten() {
             *entry = position[*entry as usize];
         }
 
-        let mut remaining = &order[..];
-        for (compact, length) in groups.iter().rev() {
-            let (rest, group) = remaining.split_at(remaining.len() - length);
-            remaining = rest;
-            let start = plan.substitutions.len();
+        for group in order.chunk_by(|a, b| a.1 == b.1).rev() {
+            let start = self.substitutions.len();
             for (v, _, later) in group {
-                let first = plan.terms.len();
-                plan.terms.extend(later.iter().map(|n| [position[lookup[&(*n, *v)] as usize], *n]));
-                plan.substitutions.push(Substitution {
-                    variable: *v,
+                let first = self.terms.len();
+                self.terms.extend(later.iter().map(|n| [position[entry_of(*n, *v) as usize], names[*n as usize]]));
+                self.substitutions.push(Substitution {
+                    variable: names[*v as usize],
                     diagonal: position[diagonal[*v as usize] as usize],
                     force: position[diagonal[*v as usize] as usize + 1],
-                    terms: first..plan.terms.len(),
+                    terms: first..self.terms.len(),
                 });
             }
-            let level = start..plan.substitutions.len();
-            match compact {
-                Some(island) => plan.islands[*island as usize].substitution_levels.push(level),
-                None => plan.substitution_levels.push(level),
-            }
+            substitution_levels.push(start..self.substitutions.len());
         }
-        plan
+        (factor_levels, substitution_levels)
     }
 
     /// Longest dependency chain of any island.

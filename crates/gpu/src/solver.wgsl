@@ -100,6 +100,8 @@ struct Control {
 const NONE = 0xffffffffu;
 const LANES = 64u;
 const PROBES = 16u;
+// How exactly the length of a step is searched for, relative to the length.
+const SEARCH_PRECISION = 1e-4;
 // Per chunk: one sum per probe, then errors, movement and whether any row changes state.
 const SUMS = 19u;
 const ISLAND_WORDS = 13u;
@@ -666,7 +668,8 @@ fn newton_search(island: Island, slope: f32, curvature: f32) -> Island {
         next.high = island.length;
     }
     let step = slope / curvature;
-    if next.low == next.high || abs(step) <= 1e-6 * island.length {
+    // Any closer and rounding decides the sign of the slope. The next step makes up for the rest.
+    if next.high - next.low <= SEARCH_PRECISION * next.high || abs(step) <= SEARCH_PRECISION * island.length {
         next.low = next.high;
         return next;
     }

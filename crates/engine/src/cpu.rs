@@ -1,7 +1,7 @@
 //! Reference solver. Double precision, deterministic, and the definition of a correct result.
 
 use crate::plan::Plan;
-use crate::problem::{Flow, NONE, Problem, REQUIRED_COMPLIANCE};
+use crate::problem::{Flow, FlowItem, NONE, Problem, REQUIRED_COMPLIANCE};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -35,6 +35,11 @@ pub struct State {
 impl State {
     pub fn new(problem: &Problem) -> State {
         State { x: problem.initial.clone(), previous: problem.initial.clone(), forces: vec![0.0; problem.rows.len()] }
+    }
+
+    /// Starts at rest with the given geometry.
+    pub fn at(problem: &Problem, x: Vec<f64>) -> State {
+        State { previous: x.clone(), x, ..State::new(problem) }
     }
 }
 
@@ -71,36 +76,49 @@ pub fn is_selected(problem: &Problem, errors: &[f64], row: usize) -> bool {
     best == row
 }
 
+/// Breaks the items of a flow into lines within `width`, passes their positions from the corner of the
+/// container to `place`, and returns the height including padding.
+pub fn break_lines(
+    problem: &Problem,
+    flow: &Flow,
+    width: f64,
+    size_of: impl Fn(&FlowItem) -> [f64; 2],
+    mut place: impl FnMut(usize, [f64; 2]),
+) -> f64 {
+    // The slack keeps content that defines its own container width on one line.
+    let available = width - 2.0 * flow.padding + 0.01;
+    let (mut left, mut top, mut line_height) = (0.0, 0.0, 0.0_f64);
+    for i in flow.items.clone() {
+        let item = &problem.flow_items[i];
+        let size = size_of(item);
+        if item.forced_break || (left > 0.0 && left + size[0] > available) {
+            top += line_height + flow.gap[1];
+            left = 0.0;
+            line_height = 0.0;
+        }
+        place(i, [flow.padding + left, flow.padding + top]);
+        left += size[0] + flow.gap[0];
+        line_height = line_height.max(size[1]);
+    }
+    top + line_height + 2.0 * flow.padding
+}
+
 /// Breaks lines at the current container width and writes the resulting row targets.
 pub fn flow(problem: &Problem, flow: &Flow, x: &[f64], targets: &mut [f64], positions: &mut [[f64; 2]]) {
-    {
-        let base = flow.node as usize * 4;
-        // The slack keeps content that defines its own container width on one line.
-        let available = x[base + 2] - x[base] - 2.0 * flow.padding + 0.01;
-        let (mut left, mut top, mut line_height) = (0.0, 0.0, 0.0_f64);
-        for i in flow.items.clone() {
-            let item = &problem.flow_items[i];
-            let size = if item.node == NONE {
-                item.size
-            } else {
-                let node = item.node as usize * 4;
-                [x[node + 2] - x[node], x[node + 3] - x[node + 1]]
-            };
-            if item.forced_break || (left > 0.0 && left + size[0] > available) {
-                top += line_height + flow.gap[1];
-                left = 0.0;
-                line_height = 0.0;
-            }
-            positions[i] = [flow.padding + left, flow.padding + top];
-            if item.position_rows != NONE {
-                targets[item.position_rows as usize] = positions[i][0];
-                targets[item.position_rows as usize + 1] = positions[i][1];
-            }
-            left += size[0] + flow.gap[0];
-            line_height = line_height.max(size[1]);
+    let extent = |node: u32| {
+        let base = node as usize * 4;
+        [x[base + 2] - x[base], x[base + 3] - x[base + 1]]
+    };
+    let size_of = |item: &FlowItem| if item.node == NONE { item.size } else { extent(item.node) };
+    let height = break_lines(problem, flow, extent(flow.node)[0], size_of, |i, position| {
+        positions[i] = position;
+        let rows = problem.flow_items[i].position_rows;
+        if rows != NONE {
+            targets[rows as usize] = position[0];
+            targets[rows as usize + 1] = position[1];
         }
-        targets[flow.height_row as usize] = top + line_height + 2.0 * flow.padding;
-    }
+    });
+    targets[flow.height_row as usize] = height;
 }
 
 pub fn solve(problem: &Problem, plan: &Plan, state: &mut State, settings: Settings) -> Solution {
