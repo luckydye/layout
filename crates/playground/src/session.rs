@@ -1,19 +1,19 @@
 //! All state and logic of the playground. The UI reads a `Session` and sends it `Command`s.
 
-use crate::text::{EguiShaper, glyphs};
+use crate::text::{EguiShaper, Glyphs};
 use eframe::egui::Context;
 use layout_engine::constraint::{Anchor, Axis, Constraint, NodeId, Relation, Rule, Strength, anchor};
 use layout_engine::cpu::{Settings, State, solve};
 use layout_engine::document::{Document, Element, Extent, Layout, Material, Preferred, Style};
-use layout_engine::estimate::estimate;
-use layout_engine::lower::{Lowered, check, check_element, is_filled, lower, main_axis, relower};
+use layout_engine::lower::{check, check_element, is_filled, lower_part, main_axis, relower};
+use layout_engine::parts::{Part, Parts};
 use layout_engine::plan::Plan;
 use layout_engine::problem::NONE;
-use layout_engine::render_graph::{DrawItem, render_graph};
+use layout_engine::render_graph::{paint_order, render_graph};
 use layout_engine::scenes::{SAND, scenes};
-use layout_gpu::renderer::{Camera, RenderPipelines, Scene, instances};
+use layout_gpu::renderer::{Camera, Picture, RenderPipelines, Scene};
 use layout_gpu::solver::{GpuSolver, Pipelines, Report};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -114,8 +114,18 @@ pub struct Gpu {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conflict {
+    /// The part of the document it is in.
+    pub part: NodeId,
     pub constraint: Constraint,
     pub error: f64,
+}
+
+/// A constraint to draw on the canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub constraint: Constraint,
+    pub force: f64,
+    pub is_violated: bool,
 }
 
 pub struct Session {
@@ -134,19 +144,17 @@ pub struct Session {
     /// Why the last command was refused.
     pub refusal: Option<String>,
 
-    pub lowered: Lowered,
-    pub plan: Plan,
+    /// The document as the solver sees it.
+    pub parts: Parts,
     pub solver: GpuSolver,
-    pub state: State,
-    pub forces: Vec<f64>,
     pub report: Report,
     pub solve_ms: f64,
     pub conflicts: Vec<Conflict>,
 
-    pub items: Vec<DrawItem>,
-    pub owners: Vec<NodeId>,
+    /// By root. Trees that change lose theirs until the next `redraw`.
+    pub pictures: HashMap<NodeId, Picture>,
+    pub glyphs: Glyphs,
     pub scene: Arc<Scene>,
-    pub glyph_scale: f32,
 }
 
 impl Session {
@@ -154,12 +162,9 @@ impl Session {
         let mut scenes = scenes();
         let scene_names = scenes.iter().map(|(name, _)| *name).collect();
         let document = scenes.swap_remove(0).1;
-        let lowered = lower(&document, &EguiShaper(ctx));
-        let plan = Plan::new(&lowered.problem);
-        let state = State::at(&lowered.problem, estimate(&document, &lowered));
-        let solver = GpuSolver::new(&gpu.device, &gpu.solver, &lowered.problem, &plan, Settings::REST, &state.x);
-        let items = render_graph(&document, &lowered);
-        let (scene, owners) = make_scene(ctx, &gpu, &solver, &items, &lowered, glyph_scale);
+        let solver = GpuSolver::new(&gpu.device, &gpu.solver, Settings::REST);
+        let glyphs = Glyphs::new(ctx, &gpu, glyph_scale);
+        let scene = Arc::new(Scene::new(&gpu.device, &gpu.render, &solver, &[], &glyphs.atlas));
         let mut session = Session {
             gpu,
             scene_names,
@@ -173,19 +178,17 @@ impl Session {
             is_animated: false,
             is_moving: false,
             refusal: None,
-            lowered,
-            plan,
+            parts: Parts::default(),
             solver,
-            state,
-            forces: vec![],
             report: Report::default(),
             solve_ms: 0.0,
             conflicts: vec![],
-            items,
-            owners,
+            pictures: HashMap::new(),
+            glyphs,
             scene,
-            glyph_scale,
         };
+        session.compile(ctx, &BTreeSet::new());
+        session.redraw(ctx, glyph_scale);
         session.solve();
         session
     }
@@ -193,21 +196,21 @@ impl Session {
     /// Applies commands and advances the layout. `press` identifies the current pointer press.
     pub fn update(&mut self, ctx: &Context, commands: Vec<Command>, press: Option<f64>, glyph_scale: f32) {
         let mut has_changed = false;
-        let mut is_new_scene = false;
-        let mut edited = vec![];
+        let mut is_replaced = false;
+        // The layout is compiled after every command, because the next one may look at it.
         for command in commands {
             // Dragging sends one of these per frame, so it avoids work on the whole document.
             if let Command::Replace(id, element) = command {
-                if let Some(is_restyled) = self.replace(id, *element, press) {
-                    edited.push((id, is_restyled));
-                }
+                is_replaced |= self.replace(ctx, id, *element, press);
                 continue;
             }
             let before = self.document.clone();
             let is_history = matches!(command, Command::Undo | Command::Redo);
-            is_new_scene |= matches!(command, Command::LoadScene(_));
+            let is_new_scene = matches!(command, Command::LoadScene(_));
             self.apply(command);
-            if self.document == before {
+            let edited = self.document.changed_roots(&before);
+            let is_same = self.document.roots == before.roots && self.document.constraints == before.constraints;
+            if edited.is_empty() && is_same {
                 continue;
             }
             if let Err(reason) = check(&self.document) {
@@ -224,37 +227,28 @@ impl Session {
                 self.last_press = press;
                 self.redo.clear();
             }
-        }
-        if has_changed {
-            self.selection.retain(|id| self.document.elements.contains_key(id));
             if is_new_scene {
                 // Its elements have nothing to do with the old ones that had the same ids.
-                self.lowered = Lowered::default();
+                self.parts = Parts::default();
+                self.solver = GpuSolver::new(&self.gpu.device, &self.gpu.solver, Settings::REST);
+                self.pictures.clear();
             }
-            self.rebuild(ctx);
-        } else {
-            for (id, _) in &edited {
-                if !self.patch(ctx, *id) {
-                    self.rebuild(ctx);
-                    break;
-                }
-            }
-            let is_restyled = edited.iter().any(|(_, is_restyled)| *is_restyled);
-            if is_restyled || self.glyph_scale != glyph_scale {
-                self.glyph_scale = glyph_scale;
-                self.items = render_graph(&self.document, &self.lowered);
-                self.rebuild_scene(ctx);
-            }
+            self.selection.retain(|id| self.document.elements.contains_key(id));
+            self.compile(ctx, &edited);
         }
-        if has_changed || !edited.is_empty() || self.is_moving {
+        let is_missing = self.pictures.len() != self.document.roots.len();
+        if has_changed || is_missing || !self.glyphs.is_sharp(ctx, glyph_scale) {
+            self.redraw(ctx, glyph_scale);
+        }
+        if has_changed || is_replaced || self.is_moving {
             self.solve();
         }
     }
 
-    /// Edits one element in place. Returns whether it looks different, or `None` if nothing changed.
-    pub fn replace(&mut self, id: NodeId, element: Element, press: Option<f64>) -> Option<bool> {
+    /// Edits one element in place. Returns whether anything changed.
+    pub fn replace(&mut self, ctx: &Context, id: NodeId, element: Element, press: Option<f64>) -> bool {
         if *self.document.element(id) == element {
-            return None;
+            return false;
         }
         let is_new_edit = press.is_none() || press != self.last_press;
         let before = is_new_edit.then(|| self.document.clone());
@@ -268,24 +262,24 @@ impl Session {
         if let Err(reason) = checked {
             self.refusal = Some(reason);
             *self.document.element_mut(id) = old;
-            return None;
+            return false;
         }
         self.refusal = None;
         self.undo.extend(before);
         self.last_press = press;
         self.redo.clear();
-        Some(is_restyled)
-    }
 
-    /// Updates the constraints around one edited element. Returns false if the structure changed.
-    pub fn patch(&mut self, ctx: &Context, id: NodeId) -> bool {
-        match relower(&self.document, &EguiShaper(ctx), &mut self.lowered, id) {
-            Some(rows) => {
-                self.solver.update(&self.gpu.queue, &self.lowered.problem, &rows);
-                true
-            }
-            None => false,
+        let root = self.document.root_of(id);
+        let key = self.parts.keys[&root];
+        let lowered = &mut self.parts.parts.get_mut(&key).expect("every key has a part").lowered;
+        match relower(&self.document, &EguiShaper(ctx), lowered, id) {
+            Some(rows) => self.solver.update(&self.gpu.queue, key, &lowered.problem, &rows),
+            None => self.compile(ctx, &BTreeSet::from([root])),
         }
+        if is_restyled {
+            self.pictures.remove(&root);
+        }
+        true
     }
 
     pub fn apply(&mut self, command: Command) {
@@ -483,92 +477,86 @@ impl Session {
         }
     }
 
-    pub fn rebuild(&mut self, ctx: &Context) {
-        let lowered = lower(&self.document, &EguiShaper(ctx));
-        if lowered.problem.has_structure_of(&self.lowered.problem) {
-            let rows = 0..lowered.problem.rows.len();
-            self.solver.update(&self.gpu.queue, &lowered.problem, &[rows]);
-        } else {
-            self.plan = Plan::new(&lowered.problem);
-            let mut state = State::at(&lowered.problem, estimate(&self.document, &lowered));
-            for (id, node) in &lowered.problem.index {
-                // Elements stay where they are. Generated guides change meaning with the structure.
-                let is_element = self.document.elements.contains_key(id);
-                if let Some(old) = self.lowered.problem.index.get(id).filter(|_| is_element) {
-                    let old = &self.state.x[old * 4..old * 4 + 4];
-                    state.x[node * 4..node * 4 + 4].copy_from_slice(old);
-                }
+    /// Compiles the parts that an edit changed. `edited` are the roots of the elements that differ.
+    pub fn compile(&mut self, ctx: &Context, edited: &BTreeSet<NodeId>) {
+        let changes = self.parts.update(&self.document, edited, &EguiShaper(ctx));
+        self.solver.apply(&self.gpu.device, &self.gpu.queue, &self.gpu.solver, &self.parts, &changes);
+        // They may be somewhere else in the solver, or have other words.
+        for key in changes.added.iter().chain(&changes.revalued) {
+            for root in &self.parts.parts[key].lowered.roots {
+                self.pictures.remove(root);
             }
-            state.previous = state.x.clone();
-            let (device, pipelines) = (&self.gpu.device, &self.gpu.solver);
-            self.solver = GpuSolver::new(device, pipelines, &lowered.problem, &self.plan, Settings::REST, &state.x);
-            self.state = state;
         }
-        self.lowered = lowered;
-        self.items = render_graph(&self.document, &self.lowered);
-        self.rebuild_scene(ctx);
+        self.pictures.retain(|root, _| self.parts.keys.contains_key(root));
+        self.conflicts.retain(|conflict| self.parts.parts.contains_key(&conflict.part));
     }
 
-    pub fn rebuild_scene(&mut self, ctx: &Context) {
-        (self.scene, self.owners) =
-            make_scene(ctx, &self.gpu, &self.solver, &self.items, &self.lowered, self.glyph_scale);
+    /// Draws the trees that have no picture, and puts all of them together.
+    pub fn redraw(&mut self, ctx: &Context, glyph_scale: f32) {
+        if self.glyphs.prepare(ctx, &self.gpu, glyph_scale) {
+            self.pictures.clear();
+        }
+        let order = paint_order(&self.document, &self.document.roots);
+        for root in &order {
+            if !self.pictures.contains_key(root) {
+                let key = self.parts.keys[root];
+                let lowered = &self.parts.parts[&key].lowered;
+                let items = render_graph(&self.document, lowered, *root);
+                let words = self.glyphs.words(&items, lowered);
+                self.pictures.insert(*root, Picture::new(&items, lowered, &self.solver.slots[&key], &words));
+            }
+        }
+        self.glyphs.refresh(&self.gpu);
+        let pictures: Vec<&Picture> = order.iter().map(|root| &self.pictures[root]).collect();
+        let scene = Scene::new(&self.gpu.device, &self.gpu.render, &self.solver, &pictures, &self.glyphs.atlas);
+        self.scene = Arc::new(scene);
     }
 
     pub fn solve(&mut self) {
         let settings = Settings { time_step: self.is_animated.then_some(FRAME_TIME), ..Settings::REST };
-        let problem = &self.lowered.problem;
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-        let before = self.state.x.clone();
         let start = Instant::now();
+        let mut movement: f64 = 0.0;
         match self.backend {
             Backend::Cpu => {
-                let solution = solve(problem, &self.plan, &mut self.state, settings);
+                self.report = Report { converged: true, ..Report::default() };
+                for (key, part) in &mut self.parts.parts {
+                    let before = part.state.x.clone();
+                    let solution = solve(&part.lowered.problem, &part.plan, &mut part.state, settings);
+                    self.solver.write_geometry(queue, *key, &part.lowered.problem, &solution.x, &solution.flow_positions);
+                    movement = movement.max(largest_movement(&before, &solution.x));
+                    part.forces = solution.forces;
+                    self.report.include(&solution.steps, solution.converged);
+                    self.report.solved.push(*key);
+                }
                 self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
-                self.solver.write_geometry(queue, problem, &solution.x, &solution.flow_positions);
-                self.report = Report { steps: solution.steps, converged: solution.converged };
-                self.forces = solution.forces;
             }
             Backend::Gpu => {
                 self.solver.set_time_step(queue, settings.time_step);
                 self.report = self.solver.solve(device, queue, &self.gpu.solver);
                 self.solve_ms = start.elapsed().as_secs_f64() * 1e3;
                 // Only the overlays and the inspector need this copy, drawing does not.
-                self.state.previous = before.clone();
-                self.state.x = self.solver.read_geometry(device, queue);
-                self.forces = self.solver.read_forces(device, queue);
+                let solved = self.solver.read(device, queue, &self.report.solved);
+                for (key, (x, forces)) in self.report.solved.iter().zip(solved) {
+                    let part = self.parts.parts.get_mut(key).expect("the solver has the same parts");
+                    movement = movement.max(largest_movement(&part.state.x, &x));
+                    part.state.previous = std::mem::replace(&mut part.state.x, x);
+                    part.forces = forces;
+                }
             }
         }
-        let movement = before.iter().zip(&self.state.x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         self.is_moving = self.is_animated && movement > 0.02;
-        self.conflicts = self.find_conflicts();
-    }
-
-    /// Required constraints that cannot all hold.
-    pub fn find_conflicts(&self) -> Vec<Conflict> {
-        let problem = &self.lowered.problem;
-        // Flow rows get their target while solving, so their error cannot be measured here.
-        let heights = problem.flows.iter().map(|flow| flow.height_row);
-        let placed = problem.flow_items.iter().map(|item| item.position_rows).filter(|row| *row != NONE);
-        let flow_rows: HashSet<u32> = heights.chain(placed.flat_map(|row| [row, row + 1])).collect();
-        let mut conflicts: Vec<Conflict> = vec![];
-        for (i, row) in problem.rows.iter().enumerate() {
-            let constraint = problem.constraints[problem.row_constraint[i]];
-            if constraint.strength != Strength::Required || self.forces[i] == 0.0 || flow_rows.contains(&(i as u32)) {
-                continue;
-            }
-            let error = (row.measure(&self.state.x) - row.target).abs();
-            if error > VISIBLE {
-                conflicts.push(Conflict { constraint, error });
-            }
-        }
-        conflicts.sort_by(|a, b| b.error.total_cmp(&a.error));
-        conflicts
+        self.conflicts.retain(|conflict| self.report.solved.binary_search(&conflict.part).is_err());
+        let found = self.report.solved.iter().flat_map(|key| find_conflicts(*key, &self.parts.parts[key]));
+        self.conflicts.extend(found);
+        self.conflicts.sort_by(|a, b| b.error.total_cmp(&a.error));
     }
 
     /// Left, top, right, bottom in world units.
     pub fn rect(&self, id: NodeId) -> [f64; 4] {
-        let base = self.lowered.problem.index[&id] * 4;
-        self.state.x[base..base + 4].try_into().expect("four edges")
+        let part = self.parts.part_of(&self.document, id);
+        let base = part.lowered.problem.index[&id] * 4;
+        part.state.x[base..base + 4].try_into().expect("four edges")
     }
 
     pub fn bounds(&self, ids: &[NodeId]) -> [f64; 4] {
@@ -581,9 +569,15 @@ impl Session {
     pub fn hit_test(&self, world: [f64; 2]) -> Option<NodeId> {
         let pointer = world.map(|v| v as f32);
         let camera = Camera { pan: [0.0; 2], size: [1.0; 2], pointer, zoom: 1.0, instances: 0 };
-        let instance =
-            self.scene.hit_test(&self.gpu.device, &self.gpu.queue, &self.gpu.render, camera)?;
-        Some(self.owners[instance])
+        let mut instance = self.scene.hit_test(&self.gpu.device, &self.gpu.queue, &self.gpu.render, camera)?;
+        for root in paint_order(&self.document, &self.document.roots) {
+            let owners = &self.pictures[&root].owners;
+            match owners.get(instance) {
+                Some(owner) => return Some(*owner),
+                None => instance -= owners.len(),
+            }
+        }
+        unreachable!("the scene has only instances of its pictures")
     }
 
     /// The only selected element.
@@ -731,6 +725,9 @@ impl Session {
             let options = if axes[axis as usize] { self.sizings(id, axis) } else { vec![] };
             options.into_iter().filter(|sizing| !matches!(sizing, Sizing::Fixed(_))).collect::<Vec<_>>()
         });
+        // Nothing outside this part can have an influence.
+        let part = &self.parts.part_of(&self.document, id).lowered;
+        let constraints = &part.problem.constraints[part.generated..];
         let mut snaps = [[None; 2]; 2];
         for i in 0..options[0].len().max(options[1].len()) {
             let mut document = self.document.clone();
@@ -739,7 +736,7 @@ impl Session {
                     self.set_sizing(document.element_mut(id), axis, *sizing);
                 }
             }
-            let problem = lower(&document, &EguiShaper(ctx)).problem;
+            let problem = lower_part(&document, &part.roots, constraints, &EguiShaper(ctx)).problem;
             let solution = solve(&problem, &Plan::new(&problem), &mut State::new(&problem), Settings::REST);
             let base = problem.index[&id] * 4;
             for axis in 0..2 {
@@ -851,14 +848,43 @@ impl Session {
     }
 
     /// Largest force any row of a constraint applies.
-    pub fn force_of(&self, constraint: usize) -> f64 {
-        let first = self.lowered.problem.row_constraint.partition_point(|source| *source < constraint);
-        self.lowered.problem.row_constraint[first..]
-            .iter()
-            .take_while(|source| **source == constraint)
-            .enumerate()
-            .map(|(i, _)| self.forces[first + i].abs())
-            .fold(0.0, f64::max)
+    pub fn force_of(&self, part: &Part, constraint: usize) -> f64 {
+        let owners = &part.lowered.problem.row_constraint;
+        let first = owners.partition_point(|owner| *owner < constraint);
+        let end = owners.partition_point(|owner| *owner <= constraint);
+        part.forces[first..end].iter().fold(0.0, |largest, force| force.abs().max(largest))
+    }
+
+    /// The same for a constraint of the document.
+    pub fn authored_force(&self, index: usize) -> f64 {
+        let constraints = &self.document.constraints;
+        let key = |constraint: &Constraint| self.parts.key_of(&self.document, constraint.rule.nodes()[0]);
+        let own = key(&constraints[index]);
+        // Parts keep their constraints in the order of the document.
+        let rank = constraints[..index].iter().filter(|constraint| key(constraint) == own).count();
+        let part = &self.parts.parts[&own];
+        self.force_of(part, part.lowered.generated + rank)
+    }
+
+    /// Constraints between elements that are part of the selection, and authored ones that cannot hold.
+    pub fn shown_constraints(&self, with_generated: bool) -> Vec<Shown> {
+        let selected = self.selection.iter().map(|id| self.parts.key_of(&self.document, *id));
+        let keys: BTreeSet<NodeId> = selected.chain(self.conflicts.iter().map(|conflict| conflict.part)).collect();
+        let mut shown = vec![];
+        for part in keys.iter().map(|key| &self.parts.parts[key]) {
+            let first_authored = part.lowered.generated;
+            let first = if with_generated { 0 } else { first_authored };
+            for (i, constraint) in part.lowered.problem.constraints.iter().enumerate().skip(first) {
+                let nodes = constraint.rule.nodes();
+                let is_selected = nodes.iter().any(|node| self.selection.contains(node));
+                let is_violated = self.conflicts.iter().any(|conflict| conflict.constraint == *constraint);
+                let is_between_elements = nodes.iter().all(|node| self.document.elements.contains_key(node));
+                if is_between_elements && (is_selected || (is_violated && i >= first_authored)) {
+                    shown.push(Shown { constraint: *constraint, force: self.force_of(part, i), is_violated });
+                }
+            }
+        }
+        shown
     }
 
     pub fn name(&self, id: NodeId) -> String {
@@ -911,16 +937,27 @@ pub fn contains([left, top, right, bottom]: [f64; 4], [x, y]: [f64; 2]) -> bool 
     (left..=right).contains(&x) && (top..=bottom).contains(&y)
 }
 
-pub fn make_scene(
-    ctx: &Context,
-    gpu: &Gpu,
-    solver: &GpuSolver,
-    items: &[DrawItem],
-    lowered: &Lowered,
-    glyph_scale: f32,
-) -> (Arc<Scene>, Vec<NodeId>) {
-    let (words, atlas) = glyphs(ctx, items, lowered, glyph_scale);
-    let (instances, owners) = instances(items, lowered, &words);
-    let scene = Scene::new(&gpu.device, &gpu.queue, &gpu.render, solver, &instances, &atlas);
-    (Arc::new(scene), owners)
+pub fn largest_movement(before: &[f64], after: &[f64]) -> f64 {
+    before.iter().zip(after).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+}
+
+/// Required constraints that cannot all hold.
+pub fn find_conflicts(key: NodeId, part: &Part) -> Vec<Conflict> {
+    let problem = &part.lowered.problem;
+    // Flow rows get their target while solving, so their error cannot be measured here.
+    let heights = problem.flows.iter().map(|flow| flow.height_row);
+    let placed = problem.flow_items.iter().map(|item| item.position_rows).filter(|row| *row != NONE);
+    let flow_rows: HashSet<u32> = heights.chain(placed.flat_map(|row| [row, row + 1])).collect();
+    let mut conflicts: Vec<Conflict> = vec![];
+    for (i, row) in problem.rows.iter().enumerate() {
+        let constraint = problem.constraints[problem.row_constraint[i]];
+        if constraint.strength != Strength::Required || part.forces[i] == 0.0 || flow_rows.contains(&(i as u32)) {
+            continue;
+        }
+        let error = (row.measure(&part.state.x) - row.target).abs();
+        if error > VISIBLE {
+            conflicts.push(Conflict { part: key, constraint, error });
+        }
+    }
+    conflicts
 }

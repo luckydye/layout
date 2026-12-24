@@ -107,12 +107,18 @@ pub struct Block {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lowered {
+    pub roots: Vec<NodeId>,
     pub problem: Problem,
+    /// How many of the constraints are generated. The authored ones follow them.
+    pub generated: usize,
     pub words: Vec<PlacedWord>,
     pub blocks: HashMap<NodeId, Block>,
     /// The share guide of every row and column, with the block that defines it.
     pub shares: HashMap<NodeId, (NodeId, Block)>,
 }
+
+/// Ids of generated nodes start here, far above those of elements.
+pub const FIRST_GUIDE: NodeId = 1 << 31;
 
 /// Hands out ids for generated nodes.
 pub struct Guides {
@@ -230,25 +236,34 @@ pub fn starting_rect(element: &Element) -> [f64; 4] {
 
 /// Panics if `check` rejects the document.
 pub fn lower(document: &Document, shaper: &dyn Shaper) -> Lowered {
-    check(document).unwrap_or_else(|reason| panic!("{reason}"));
-    let mut out = Lowered::default();
-    for (id, element) in &document.elements {
+    lower_part(document, &document.roots, &document.constraints, shaper)
+}
+
+/// Compiles the trees below `roots`. `constraints` must not mention any others.
+pub fn lower_part(document: &Document, roots: &[NodeId], constraints: &[Constraint], shaper: &dyn Shaper) -> Lowered {
+    let mut ids: Vec<NodeId> = roots.iter().flat_map(|root| document.subtree(*root)).collect();
+    ids.sort_unstable();
+    let elements = || ids.iter().map(|id| (id, document.element(*id)));
+    let mut out = Lowered { roots: roots.to_vec(), ..Lowered::default() };
+    for (id, element) in elements() {
+        check_element(document, element).unwrap_or_else(|reason| panic!("{reason}"));
         out.problem.add_node(*id, starting_rect(element), element.material.mass, element.material.damping);
     }
-    let mut guides = Guides { next: document.next_id, exist: false };
-    for (id, element) in &document.elements {
+    let mut guides = Guides { next: FIRST_GUIDE, exist: false };
+    for (id, element) in elements() {
         if main_axis(&element.layout).is_some() && !element.children.is_empty() {
             let guide = guides.next;
             let block = out.record(&mut guides, |out, guides| lower_share(document, element, guides, out));
             out.shares.insert(*id, (guide, block));
         }
     }
-    for id in document.elements.keys() {
+    for id in &ids {
         let share = document.element(*id).parent.and_then(|parent| out.shares.get(&parent)).map(|(guide, _)| *guide);
         let block = out.record(&mut guides, |out, guides| lower_element(document, *id, share, shaper, guides, out));
         out.blocks.insert(*id, block);
     }
-    for constraint in &document.constraints {
+    out.generated = out.problem.constraints.len();
+    for constraint in constraints {
         out.problem.add(*constraint);
     }
     out

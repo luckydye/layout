@@ -1,6 +1,6 @@
 //! Draws a render graph from the solver's buffers. No geometry passes through the CPU.
 
-use crate::solver::{GpuSolver, read};
+use crate::solver::{Buffer, GpuSolver, Kind, Slot, read_ranges};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use layout_engine::constraint::NodeId;
 use layout_engine::lower::Lowered;
@@ -16,6 +16,7 @@ pub struct Instance {
     pub glyph: [f32; 4],
     pub uv: [f32; 4],
     pub node: u32,
+    /// How many instances before this one its clipping box is. 0 if there is none.
     pub clip: u32,
     pub flow_item: u32,
     pub radius: f32,
@@ -41,7 +42,7 @@ pub struct Camera {
 pub struct Glyph {
     pub offset: [f32; 2],
     pub size: [f32; 2],
-    /// Left, top, right, bottom in 0..1.
+    /// Left, top, right, bottom in pixels of the atlas.
     pub uv: [f32; 4],
 }
 
@@ -52,40 +53,75 @@ pub struct Atlas {
     pub coverage: Vec<u8>,
 }
 
-/// Expands words into glyphs. Returns the instances and the element each one belongs to.
-pub fn instances(items: &[DrawItem], lowered: &Lowered, glyphs: &[Vec<Glyph>]) -> (Vec<Instance>, Vec<NodeId>) {
-    let mut instances = vec![];
-    let mut owners = vec![];
-    let mut first_instance = Vec::with_capacity(items.len());
-    for item in items {
-        first_instance.push(instances.len() as u32);
-        let base = Instance {
-            node: item.node as u32,
-            clip: item.clip.map_or(NONE, |clip| first_instance[clip]),
-            flow_item: NONE,
-            ..Instance::zeroed()
-        };
-        match &item.paint {
-            Paint::Box(style) => instances.push(Instance {
-                fill: style.fill,
-                border: style.border,
-                radius: style.radius,
-                border_width: style.border_width,
-                shadow: style.shadow,
-                blur: style.blur,
-                ..base
-            }),
-            Paint::Word { word, color, .. } => instances.extend(glyphs[*word].iter().map(|glyph| Instance {
-                fill: *color,
-                glyph: [glyph.offset[0], glyph.offset[1], glyph.size[0], glyph.size[1]],
-                uv: glyph.uv,
-                flow_item: lowered.words[*word].flow_item as u32,
-                ..base
-            })),
+/// One tree, ready to draw. It stays valid for as long as its part keeps its place in the solver.
+#[derive(Clone, Debug, Default)]
+pub struct Picture {
+    pub instances: Vec<Instance>,
+    /// The element each instance belongs to.
+    pub owners: Vec<NodeId>,
+}
+
+impl Picture {
+    /// Expands words into glyphs.
+    pub fn new(items: &[DrawItem], lowered: &Lowered, slot: &Slot, glyphs: &[Vec<Glyph>]) -> Picture {
+        let mut picture = Picture::default();
+        let mut first_instance = Vec::with_capacity(items.len());
+        for item in items {
+            let first = picture.instances.len();
+            first_instance.push(first);
+            let base = Instance {
+                node: slot.base(Kind::Variables) / 4 + item.node as u32,
+                flow_item: NONE,
+                ..Instance::zeroed()
+            };
+            match &item.paint {
+                Paint::Box(style) => picture.instances.push(Instance {
+                    fill: style.fill,
+                    border: style.border,
+                    radius: style.radius,
+                    border_width: style.border_width,
+                    shadow: style.shadow,
+                    blur: style.blur,
+                    ..base
+                }),
+                Paint::Word { word, color, .. } => {
+                    picture.instances.extend(glyphs[*word].iter().map(|glyph| Instance {
+                        fill: *color,
+                        glyph: [glyph.offset[0], glyph.offset[1], glyph.size[0], glyph.size[1]],
+                        uv: glyph.uv,
+                        flow_item: slot.base(Kind::FlowItems) + lowered.words[*word].flow_item as u32,
+                        ..base
+                    }))
+                }
+            }
+            if let Some(clip) = item.clip {
+                for (i, instance) in picture.instances.iter_mut().enumerate().skip(first) {
+                    instance.clip = (i - first_instance[clip]) as u32;
+                }
+            }
+            picture.owners.resize(picture.instances.len(), item.id);
         }
-        owners.resize(instances.len(), item.id);
+        picture
     }
-    (instances, owners)
+}
+
+pub fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas) -> wgpu::TextureView {
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("glyphs"),
+            size: wgpu::Extent3d { width: atlas.size[0], height: atlas.size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &atlas.coverage,
+    );
+    texture.create_view(&Default::default())
 }
 
 pub struct RenderPipelines {
@@ -133,7 +169,7 @@ impl RenderPipelines {
             },
             count: None,
         };
-        draw_entries.push(texture(4));
+        draw_entries.push(wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..texture(4) });
         draw_entries.push(wgpu::BindGroupLayoutEntry {
             binding: 5,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -262,7 +298,7 @@ impl Canvas {
     }
 }
 
-/// Everything needed to draw one lowered document.
+/// Everything needed to draw a document.
 pub struct Scene {
     pub draw_group: wgpu::BindGroup,
     pub hit_group: wgpu::BindGroup,
@@ -274,20 +310,36 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// `pictures` are drawn on top of each other in this order.
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         pipelines: &RenderPipelines,
         solver: &GpuSolver,
-        instances: &[Instance],
-        atlas: &Atlas,
+        pictures: &[&Picture],
+        atlas: &wgpu::TextureView,
     ) -> Scene {
-        assert!(!instances.is_empty(), "nothing to draw");
-        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let count: usize = pictures.iter().map(|picture| picture.instances.len()).sum();
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            contents: cast_slice(instances),
+            // Bindings must not be empty, but documents can be.
+            size: (count.max(1) * size_of::<Instance>()) as u64,
             usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
         });
+        let mut blurring = vec![];
+        {
+            let mut view = instance_buffer.get_mapped_range_mut(..).expect("mapped at creation");
+            let mut first = 0;
+            for picture in pictures {
+                let bytes: &[u8] = cast_slice(&picture.instances);
+                let start = first * size_of::<Instance>();
+                view.slice(start..start + bytes.len()).copy_from_slice(bytes);
+                let blurs = |i: &usize| picture.instances[*i].blur > 0.0;
+                blurring.extend((0..picture.instances.len()).filter(blurs).map(|i| (first + i) as u32));
+                first += picture.instances.len();
+            }
+        }
+        instance_buffer.unmap();
         let make_buffer = |label, size: usize, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -298,32 +350,16 @@ impl Scene {
         };
         let camera = make_buffer("camera", size_of::<Camera>(), wgpu::BufferUsages::UNIFORM);
         let topmost = make_buffer("topmost", 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("glyphs"),
-                size: wgpu::Extent3d { width: atlas.size[0], height: atlas.size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &atlas.coverage,
-        );
-        let view = texture.create_view(&Default::default());
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let shared = [
             entry(0, camera.as_entire_binding()),
-            entry(1, solver.bodies.as_entire_binding()),
+            entry(1, solver.buffer(Buffer::Bodies).as_entire_binding()),
             entry(3, instance_buffer.as_entire_binding()),
         ];
         let mut draw_entries = shared.to_vec();
         draw_entries.extend([
-            entry(2, solver.flow_positions.as_entire_binding()),
-            entry(4, wgpu::BindingResource::TextureView(&view)),
+            entry(2, solver.buffer(Buffer::FlowPositions).as_entire_binding()),
+            entry(4, wgpu::BindingResource::TextureView(atlas)),
             entry(5, wgpu::BindingResource::Sampler(&pipelines.sampler)),
         ]);
         let mut hit_entries = shared.to_vec();
@@ -336,8 +372,8 @@ impl Scene {
             hit_group: group(&pipelines.hit_layout, &hit_entries),
             camera,
             topmost,
-            instance_count: instances.len() as u32,
-            blurring: (0..instances.len() as u32).filter(|i| instances[*i as usize].blur > 0.0).collect(),
+            instance_count: count as u32,
+            blurring,
         }
     }
 
@@ -402,7 +438,7 @@ impl Scene {
             pass.dispatch_workgroups(self.instance_count.div_ceil(64), 1, 1);
         }
         queue.submit([encoder.finish()]);
-        let topmost: u32 = read(device, queue, &self.topmost, 1)[0];
+        let topmost: u32 = read_ranges(device, queue, &self.topmost, &[0..1])[0];
         topmost.checked_sub(1).map(|index| index as usize)
     }
 }

@@ -654,7 +654,6 @@ pub fn connect(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
 
 /// Authored constraints, limited to the selection if there is one.
 pub fn constraints(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
-    let generated = session.lowered.problem.constraints.len() - session.document.constraints.len();
     let mut is_empty = true;
     for (i, constraint) in session.document.constraints.iter().enumerate() {
         let nodes = constraint.rule.nodes();
@@ -686,7 +685,7 @@ pub fn constraints(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) 
                         ui.add(DragValue::new(compliance).speed(0.02).range(0.001..=1e3));
                     }
                 }
-                ui.label(RichText::new(format!("force {:.1}", session.force_of(generated + i))).color(theme::MUTED));
+                ui.label(RichText::new(format!("force {:.1}", session.authored_force(i))).color(theme::MUTED));
                 if ui.button("Remove").clicked() {
                     commands.push(Command::RemoveConstraint(i));
                 } else if edited != *constraint {
@@ -726,14 +725,17 @@ pub fn problem(session: &Session) -> Option<String> {
 
 pub fn solver(ui: &mut Ui, session: &Session) {
     convergence(ui, session);
+    let parts = || session.parts.parts.values();
+    let constraints: usize = parts().map(|part| part.lowered.problem.constraints.len()).sum();
+    let depth = parts().map(|part| part.plan.depth()).max().unwrap_or(0);
     let violation = session.report.steps.last().map_or(0.0, |step| step.violation);
     egui::Grid::new("facts").num_columns(2).show(ui, |ui| {
         for (label, value) in [
             ("Steps", session.report.steps.len().to_string()),
             ("Solve time", format!("{:.1} ms", session.solve_ms)),
             ("Worst violation", format!("{violation:.3} px")),
-            ("Constraints", session.lowered.problem.constraints.len().to_string()),
-            ("Parallel levels", session.plan.depth().to_string()),
+            ("Constraints", constraints.to_string()),
+            ("Parallel levels", depth.to_string()),
         ] {
             ui.label(RichText::new(label).color(theme::MUTED));
             ui.label(value);

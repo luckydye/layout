@@ -24,7 +24,7 @@ pub struct Estimate<'a> {
 /// Where every variable of the problem should start.
 pub fn estimate(document: &Document, lowered: &Lowered) -> Vec<f64> {
     let mut rules: HashMap<(NodeId, Axis), Vec<Rule>> = HashMap::new();
-    for constraint in &document.constraints {
+    for constraint in &lowered.problem.constraints[lowered.generated..] {
         if let Rule::Proportion { a: (id, axis), relation: Relation::Equal, .. }
         | Rule::Place { a: Anchor { node: id, axis, .. }, relation: Relation::Equal, .. } = constraint.rule
         {
@@ -37,7 +37,7 @@ pub fn estimate(document: &Document, lowered: &Lowered) -> Vec<f64> {
         Estimate { document, lowered, rules, natural: vec![[0.0; 2]; count], is_placed: vec![[false; 2]; count], x };
     // Heights follow from widths, because text wraps.
     for axis in Axis::BOTH {
-        for root in &document.roots {
+        for root in &lowered.roots {
             let size = estimate.measure(*root, axis);
             estimate.arrange(*root, axis, [document.element(*root).position[axis as usize], size]);
         }

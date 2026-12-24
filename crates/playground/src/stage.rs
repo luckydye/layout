@@ -1,6 +1,6 @@
 //! The canvas: camera, direct manipulation and overlays. Emits commands, never edits the document.
 
-use crate::session::{Command, Landing, Session, Sizing, Snap, Spacing};
+use crate::session::{Command, Landing, Session, Shown, Sizing, Snap, Spacing};
 use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -515,18 +515,7 @@ impl Stage {
         if !self.shows_constraints && !is_listed {
             return;
         }
-        let all = &session.lowered.problem.constraints;
-        let first_authored = all.len() - session.document.constraints.len();
-        let first_shown = if is_listed { 0 } else { first_authored };
-        for (i, constraint) in all.iter().enumerate().skip(first_shown) {
-            let nodes = constraint.rule.nodes();
-            let is_element = |node: &NodeId| session.document.elements.contains_key(node);
-            let is_selected = nodes.iter().any(|node| session.selection.contains(node));
-            let is_violated = session.conflicts.iter().any(|conflict| conflict.constraint == *constraint);
-            if !nodes.iter().all(is_element) || !(is_selected || (is_violated && i >= first_authored)) {
-                continue;
-            }
-            let force = session.force_of(i);
+        for Shown { constraint, force, is_violated } in session.shown_constraints(is_listed) {
             if matches!(constraint.rule, Rule::Separate { .. }) && force == 0.0 {
                 continue;
             }

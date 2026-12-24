@@ -1,9 +1,14 @@
-//! Uploads a problem and its plan, and records solver steps.
+//! Uploads problems with their plans, and records solver steps. Every part of a document has its own
+//! ranges in the buffers, so that it can come and go without touching the others.
 
+use crate::arena::Arena;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use layout_engine::constraint::NodeId;
 use layout_engine::cpu::Step;
-use layout_engine::plan::{Entry, Plan};
+use layout_engine::parts::{Changes, Parts};
+use layout_engine::plan::Plan;
 use layout_engine::problem::{NONE, Problem, Row};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 
@@ -34,8 +39,6 @@ pub struct Config {
     pub round_tolerance: f32,
     pub time_step: f32,
     pub regularisation: f32,
-    pub variables: u32,
-    pub islands: u32,
     pub zero: u32,
     pub assembly_at: u32,
     pub updates_at: u32,
@@ -46,7 +49,6 @@ pub struct Config {
     pub row_order_at: u32,
     pub variable_order_at: u32,
     pub islands_at: u32,
-    pub row_island_at: u32,
     pub variable_island_at: u32,
     pub items_at: u32,
     pub inverses_at: u32,
@@ -55,7 +57,7 @@ pub struct Config {
     pub awake_at: u32,
     pub levels_at: u32,
     pub max_steps: u32,
-    pub pad: [u32; 2],
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -215,43 +217,184 @@ impl Pipelines {
     }
 }
 
-pub struct GpuSolver {
-    /// The values last uploaded, to find out what an update changes.
-    pub uploaded_rows: Vec<GpuRow>,
-    pub uploaded_flows: Vec<u32>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Buffer {
+    Rows,
+    RowStates,
+    Plan,
+    Values,
+    Bodies,
+    Flows,
+    FlowPositions,
+    Control,
+}
+
+impl Buffer {
+    /// In the order of their bindings, which start at 2.
+    pub const ALL: [Buffer; 8] = [
+        Buffer::Rows,
+        Buffer::RowStates,
+        Buffer::Plan,
+        Buffer::Values,
+        Buffer::Bodies,
+        Buffer::Flows,
+        Buffer::FlowPositions,
+        Buffer::Control,
+    ];
+}
+
+/// What a part has a number of. Each kind is numbered across all parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Rows,
+    Variables,
+    Flows,
+    FlowItems,
+    Entries,
+    Assembly,
+    Updates,
+    Partials,
+    Substitutions,
+    Terms,
+    Chunks,
+    Islands,
+    Levels,
+}
+
+pub const KINDS: usize = 13;
+
+/// A table inside a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Table {
+    Rows,
+    RowStates,
+    /// Must stay the first table of the plan, because the shader looks for it there.
+    Entries,
+    Assembly,
+    Updates,
+    Partials,
+    Substitutions,
+    Terms,
+    Chunks,
+    RowOrder,
+    VariableOrder,
+    Islands,
+    VariableIsland,
+    FlowOrder,
+    Awake,
+    Levels,
+    /// Must stay the first table of the values.
+    Values,
+    Inverses,
+    Sums,
+    Bodies,
+    Flows,
+    FlowItems,
+    FlowPositions,
+    IslandStates,
+}
+
+pub const TABLES: usize = 24;
+
+impl Table {
+    /// Buffer, what it has one record for, and words per record.
+    pub const ALL: [(Table, Buffer, Kind, usize); TABLES] = [
+        (Table::Rows, Buffer::Rows, Kind::Rows, size_of::<GpuRow>() / 4),
+        (Table::RowStates, Buffer::RowStates, Kind::Rows, size_of::<RowState>() / 4),
+        (Table::Entries, Buffer::Plan, Kind::Entries, 9),
+        (Table::Assembly, Buffer::Plan, Kind::Assembly, 3),
+        (Table::Updates, Buffer::Plan, Kind::Updates, 3),
+        (Table::Partials, Buffer::Plan, Kind::Partials, 1),
+        (Table::Substitutions, Buffer::Plan, Kind::Substitutions, 4),
+        (Table::Terms, Buffer::Plan, Kind::Terms, 2),
+        (Table::Chunks, Buffer::Plan, Kind::Chunks, 5),
+        (Table::RowOrder, Buffer::Plan, Kind::Rows, 1),
+        (Table::VariableOrder, Buffer::Plan, Kind::Variables, 1),
+        (Table::Islands, Buffer::Plan, Kind::Islands, 13),
+        (Table::VariableIsland, Buffer::Plan, Kind::Variables, 1),
+        (Table::FlowOrder, Buffer::Plan, Kind::Flows, 1),
+        (Table::Awake, Buffer::Plan, Kind::Islands, 1),
+        (Table::Levels, Buffer::Plan, Kind::Levels, 2),
+        (Table::Values, Buffer::Values, Kind::Entries, 2),
+        (Table::Inverses, Buffer::Values, Kind::Variables, 2),
+        (Table::Sums, Buffer::Values, Kind::Chunks, SUMS * 2),
+        (Table::Bodies, Buffer::Bodies, Kind::Variables, size_of::<Body>() / 4),
+        (Table::Flows, Buffer::Flows, Kind::Flows, FLOW_WORDS),
+        (Table::FlowItems, Buffer::Flows, Kind::FlowItems, FLOW_ITEM_WORDS),
+        (Table::FlowPositions, Buffer::FlowPositions, Kind::FlowItems, 2),
+        (Table::IslandStates, Buffer::Control, Kind::Islands, size_of::<IslandState>() / 4),
+    ];
+}
+
+/// Where every table starts and how long every buffer is, in words.
+pub fn arrange_tables(arenas: &[Arena; KINDS]) -> ([usize; TABLES], [usize; 8]) {
+    let mut sizes = [0; 8];
+    sizes[Buffer::Control as usize] = size_of::<Control>() / 4;
+    let starts = Table::ALL.map(|(_, buffer, kind, words)| {
+        let size = &mut sizes[buffer as usize];
+        let start = *size;
+        *size += arenas[kind as usize].capacity * words;
+        start
+    });
+    (starts, sizes)
+}
+
+/// The ranges of one part, by `Kind`, and what has been uploaded for it.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub ranges: [Range<usize>; KINDS],
+    pub rows: Vec<GpuRow>,
     pub row_island: Vec<u32>,
-    /// Islands that take part in the next solve.
+    pub flows: Vec<u32>,
+    pub flow_items: Vec<u32>,
+    /// Which islands take part in the next solve.
     pub is_awake: Vec<bool>,
     pub is_compact: Vec<bool>,
-    pub plan: wgpu::Buffer,
+    /// See `wide_phases`.
+    pub phases: Vec<(Phase, Range<usize>)>,
+}
+
+impl Slot {
+    pub fn base(&self, kind: Kind) -> u32 {
+        self.ranges[kind as usize].start as u32
+    }
+
+    /// Whether an island is awake that is too large for one workgroup.
+    pub fn is_wide_awake(&self) -> bool {
+        self.is_awake.iter().zip(&self.is_compact).any(|(is_awake, is_compact)| *is_awake && !is_compact)
+    }
+}
+
+/// A part to upload, with the geometry it starts from.
+#[derive(Clone, Copy)]
+pub struct Upload<'a> {
+    pub key: NodeId,
+    pub problem: &'a Problem,
+    pub plan: &'a Plan,
+    pub x: &'a [f64],
+}
+
+pub struct GpuSolver {
+    pub slots: BTreeMap<NodeId, Slot>,
+    pub arenas: [Arena; KINDS],
+    pub table_starts: [usize; TABLES],
+    pub buffers: Vec<wgpu::Buffer>,
     pub staging: wgpu::Buffer,
     pub config: Config,
     pub config_buffer: wgpu::Buffer,
-    pub rows: wgpu::Buffer,
-    pub row_states: wgpu::Buffer,
-    /// Resolved geometry: four `Body` per node, in the order left, top, right, bottom.
-    pub bodies: wgpu::Buffer,
-    pub flows: wgpu::Buffer,
-    pub flow_positions: wgpu::Buffer,
-    pub control: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
-    /// `(phase, items, uniform offset)` to start the islands that are not compact, then for one step.
-    pub schedule: Vec<(Phase, usize, u32)>,
-    pub variable_count: usize,
-    pub row_count: usize,
-    pub flow_item_count: usize,
 }
 
-pub fn gpu_rows(rows: &[Row], softening: f32) -> Vec<GpuRow> {
+pub fn gpu_rows(rows: &[Row], softening: f32, first_variable: u32, first_row: u32) -> Vec<GpuRow> {
     let limit = |force: f64| force.clamp(-1e30, 1e30) as f32;
     rows.iter()
         .map(|row| GpuRow {
-            variables: row.variables,
+            variables: row.variables.map(|v| v + first_variable),
             coefficients: row.coefficients.map(|c| c as f32),
             compliance: row.compliance as f32,
             force_min: limit(row.force_min),
             force_max: limit(row.force_max),
-            alternatives: row.alternatives,
+            alternatives: shift(row.alternatives, first_row),
             inverse: widen(1.0 / (row.compliance as f32 as f64 + softening as f64)),
             goal: row.target as f32,
             pad: 0.0,
@@ -259,20 +402,139 @@ pub fn gpu_rows(rows: &[Row], softening: f32) -> Vec<GpuRow> {
         .collect()
 }
 
-/// Seven words per flow, then five words per item. Returns the tape and where the items start.
-pub fn flow_tape(problem: &Problem) -> (Vec<u32>, u32) {
+pub fn shift(index: u32, first: u32) -> u32 {
+    if index == NONE { NONE } else { index + first }
+}
+
+pub const FLOW_WORDS: usize = 7;
+pub const FLOW_ITEM_WORDS: usize = 5;
+
+/// The words of all flows and of all their items, numbered for `ranges`.
+pub fn flow_words(problem: &Problem, ranges: &[Range<usize>; KINDS]) -> (Vec<u32>, Vec<u32>) {
     let bits = |value: f64| (value as f32).to_bits();
-    let mut tape = vec![];
-    for flow in &problem.flows {
-        tape.extend([flow.node, bits(flow.padding), bits(flow.gap[0]), bits(flow.gap[1])]);
-        tape.extend([flow.items.start as u32, flow.items.end as u32, flow.height_row]);
-    }
-    let items_at = tape.len() as u32;
-    for item in &problem.flow_items {
+    let first = |kind: Kind| ranges[kind as usize].start as u32;
+    let (node, row, item) = (first(Kind::Variables) / 4, first(Kind::Rows), first(Kind::FlowItems));
+    let flows = problem.flows.iter().flat_map(|flow| {
+        let [gap_x, gap_y] = flow.gap.map(bits);
+        let items = [flow.items.start as u32 + item, flow.items.end as u32 + item];
+        [flow.node + node, bits(flow.padding), gap_x, gap_y, items[0], items[1], flow.height_row + row]
+    });
+    let items = problem.flow_items.iter().flat_map(|item| {
         let [width, height] = item.size.map(bits);
-        tape.extend([item.node, width, height, item.forced_break as u32, item.position_rows]);
+        [shift(item.node, node), width, height, item.forced_break as u32, shift(item.position_rows, row)]
+    });
+    (flows.collect(), items.collect())
+}
+
+/// Appends the plan of a part to its tables, numbered for `ranges`.
+pub fn plan_words(plan: &Plan, ranges: &[Range<usize>; KINDS], words: &mut [Vec<u32>; TABLES]) {
+    let first = |kind: Kind| ranges[kind as usize].start as u32;
+    let within = |range: &Range<usize>, kind: Kind| [range.start as u32 + first(kind), range.end as u32 + first(kind)];
+    let mut table = |table: Table, content: &mut dyn FnMut(&mut Vec<u32>)| content(&mut words[table as usize]);
+    table(Table::Entries, &mut |out| {
+        out.extend(plan.entries.iter().flat_map(|entry| {
+            let [a, a_end] = within(&entry.assembly, Kind::Assembly);
+            let [u, u_end] = within(&entry.updates, Kind::Updates);
+            let [p, p_end] = within(&entry.partials, Kind::Partials);
+            let variable = shift(entry.variable.unwrap_or(NONE), first(Kind::Variables));
+            [a, a_end, u, u_end, p, p_end, variable, entry.is_force as u32, entry.island + first(Kind::Islands)]
+        }))
+    });
+    table(Table::Assembly, &mut |out| {
+        out.extend(plan.assembly.iter().flat_map(|a| {
+            let [high, low] = widen(a.coefficient).map(f32::to_bits);
+            [a.row + first(Kind::Rows), high, low]
+        }))
+    });
+    table(Table::Updates, &mut |out| {
+        out.extend(plan.updates.iter().flat_map(|[left, right, pivot]| {
+            let variable = plan.entries[*pivot as usize].variable.expect("pivots are diagonal entries");
+            [left + first(Kind::Entries), right + first(Kind::Entries), variable + first(Kind::Variables)]
+        }))
+    });
+    table(Table::Partials, &mut |out| out.extend(plan.partials.iter().map(|entry| entry + first(Kind::Entries))));
+    table(Table::Substitutions, &mut |out| {
+        out.extend(plan.substitutions.iter().flat_map(|s| {
+            let [terms, end] = within(&s.terms, Kind::Terms);
+            [s.variable + first(Kind::Variables), s.force + first(Kind::Entries), terms, end]
+        }))
+    });
+    table(Table::Terms, &mut |out| {
+        out.extend(plan.terms.iter().flat_map(|[entry, v]| [entry + first(Kind::Entries), v + first(Kind::Variables)]))
+    });
+    table(Table::Chunks, &mut |out| {
+        out.extend(plan.chunks.iter().flat_map(|chunk| {
+            let ([row, row_end], [v, v_end]) = (within(&chunk.rows, Kind::Rows), within(&chunk.variables, Kind::Variables));
+            [chunk.island + first(Kind::Islands), row, row_end, v, v_end]
+        }))
+    });
+    table(Table::RowOrder, &mut |out| out.extend(plan.row_order.iter().map(|row| row + first(Kind::Rows))));
+    table(Table::VariableOrder, &mut |out| out.extend(plan.variable_order.iter().map(|v| v + first(Kind::Variables))));
+    table(Table::VariableIsland, &mut |out| out.extend(plan.variable_island.iter().map(|i| i + first(Kind::Islands))));
+    table(Table::FlowOrder, &mut |out| out.extend(plan.flow_order.iter().map(|flow| flow + first(Kind::Flows))));
+    let mut level = 0;
+    table(Table::Islands, &mut |out| {
+        for island in &plan.islands {
+            out.extend(within(&island.chunks, Kind::Chunks));
+            out.push(island.is_compact as u32);
+            out.extend(within(&island.rows, Kind::Rows));
+            out.extend(within(&island.variables, Kind::Variables));
+            out.extend(within(&island.flows, Kind::Flows));
+            for levels in [&island.factor_levels, &island.substitution_levels] {
+                out.extend(within(&(level..level + levels.len()), Kind::Levels));
+                level += levels.len();
+            }
+        }
+    });
+    table(Table::Levels, &mut |out| {
+        for island in &plan.islands {
+            out.extend(island.factor_levels.iter().flat_map(|level| within(level, Kind::Entries)));
+            out.extend(island.substitution_levels.iter().flat_map(|level| within(level, Kind::Substitutions)));
+        }
+    });
+}
+
+/// How much of each kind a part needs.
+pub fn count_kinds(problem: &Problem, plan: &Plan) -> [usize; KINDS] {
+    let levels = plan.islands.iter().map(|island| island.factor_levels.len() + island.substitution_levels.len()).sum();
+    [
+        problem.rows.len(),
+        problem.initial.len(),
+        problem.flows.len(),
+        problem.flow_items.len(),
+        plan.entries.len(),
+        plan.assembly.len(),
+        plan.updates.len(),
+        plan.partials.len(),
+        plan.substitutions.len(),
+        plan.terms.len(),
+        plan.chunks.len(),
+        plan.islands.len(),
+        levels,
+    ]
+}
+
+/// The dispatches for the islands of a part that are not compact, as `(phase, range)`. The first one
+/// starts them, the others make one step.
+pub fn wide_phases(plan: &Plan, ranges: &[Range<usize>; KINDS]) -> Vec<(Phase, Range<usize>)> {
+    if plan.islands.iter().all(|island| island.is_compact) {
+        return vec![];
     }
-    (tape, items_at)
+    let all = |kind: Kind| ranges[kind as usize].clone();
+    let within = |range: &Range<usize>, kind: Kind| all(kind).start + range.start..all(kind).start + range.end;
+    let mut phases = vec![
+        (Phase::BeginBodies, all(Kind::Variables)),
+        (Phase::BreakLines, all(Kind::Flows)),
+        (Phase::Measure, all(Kind::Chunks)),
+    ];
+    phases.extend(plan.factor_levels.iter().map(|level| (Phase::Factorise, within(level, Kind::Entries))));
+    phases.extend(plan.substitution_levels.iter().map(|level| (Phase::Substitute, within(level, Kind::Substitutions))));
+    phases.extend([(Phase::FindSlopes, all(Kind::Chunks)), (Phase::AcceptExact, all(Kind::Islands))]);
+    for _ in 0..4 {
+        phases.extend([(Phase::Probe, all(Kind::Chunks)), (Phase::Narrow, all(Kind::Islands))]);
+    }
+    phases.extend([(Phase::MoveBodies, all(Kind::Chunks)), (Phase::Conclude, all(Kind::Islands))]);
+    phases
 }
 
 pub fn resting_bodies(problem: &Problem, x: &[f64]) -> Vec<Body> {
@@ -287,228 +549,235 @@ pub fn resting_bodies(problem: &Problem, x: &[f64]) -> Vec<Body> {
         .collect()
 }
 
-/// Appends a table and returns where it starts.
-pub fn append(tape: &mut Vec<u32>, words: impl Iterator<Item = u32>) -> u32 {
-    let at = tape.len() as u32;
-    tape.extend(words);
-    at
+pub fn create_buffers(device: &wgpu::Device, sizes: [usize; 8]) -> Vec<wgpu::Buffer> {
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+    let create = |buffer: Buffer| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{buffer:?}")),
+            // Bindings must not be empty, and hold at least one element.
+            size: (sizes[buffer as usize] * 4).max(size_of::<GpuRow>()) as u64,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    Buffer::ALL.map(create).to_vec()
+}
+
+pub fn create_ranges(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("ranges"),
+        contents,
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
+}
+
+pub fn bind(
+    device: &wgpu::Device,
+    pipelines: &Pipelines,
+    ranges: &wgpu::Buffer,
+    config: &wgpu::Buffer,
+    buffers: &[wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let range = wgpu::BufferBinding { buffer: ranges, offset: 0, size: wgpu::BufferSize::new(8) };
+    let resources = [wgpu::BindingResource::Buffer(range), config.as_entire_binding()]
+        .into_iter()
+        .chain(buffers.iter().map(|buffer| buffer.as_entire_binding()));
+    let entries: Vec<_> =
+        (0..).zip(resources).map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("solver"),
+        layout: &pipelines.layout,
+        entries: &entries,
+    })
 }
 
 impl GpuSolver {
-    pub fn new(
-        device: &wgpu::Device,
-        pipelines: &Pipelines,
-        problem: &Problem,
-        plan: &Plan,
-        settings: layout_engine::cpu::Settings,
-        x: &[f64],
-    ) -> GpuSolver {
-        assert_eq!(x.len(), problem.initial.len(), "geometry belongs to another problem");
-        let (variables, rows) = (problem.initial.len(), problem.rows.len());
-        let inverses_at = plan.entries.len();
-        let sums_at = inverses_at + variables;
-
-        let mut tape: Vec<u32> = plan
-            .entries
-            .iter()
-            .flat_map(|entry| {
-                let Entry { island, assembly: a, updates: u, partials: p, variable, is_force } = entry;
-                let [a, u, p] = [a, u, p].map(|range| [range.start as u32, range.end as u32]);
-                [a[0], a[1], u[0], u[1], p[0], p[1], variable.unwrap_or(NONE), *is_force as u32, *island]
-            })
-            .collect();
-        let inverse_of = |pivot: u32| {
-            let variable = plan.entries[pivot as usize].variable.expect("pivots are diagonal entries");
-            inverses_at as u32 + variable
-        };
-        let (flow_words, items_at) = flow_tape(problem);
-        let mut levels = vec![];
-        let mut island_words = vec![];
-        for island in &plan.islands {
-            let mut range = |range: &Range<usize>| island_words.extend([range.start as u32, range.end as u32]);
-            range(&island.chunks);
-            let factor = levels.len();
-            levels.extend_from_slice(&island.factor_levels);
-            let substitution = levels.len();
-            levels.extend_from_slice(&island.substitution_levels);
-            let schedules = [factor..substitution, substitution..levels.len()];
-            [&island.rows, &island.variables, &island.flows].into_iter().chain(&schedules).for_each(range);
-        }
-        // Word 2 of each island tells whether it is compact.
-        let island_words: Vec<u32> = island_words
-            .chunks_exact(12)
-            .zip(&plan.islands)
-            .flat_map(|(words, island)| [&words[..2], &[island.is_compact as u32], &words[2..]].concat())
-            .collect();
+    /// Starts without any parts.
+    pub fn new(device: &wgpu::Device, pipelines: &Pipelines, settings: layout_engine::cpu::Settings) -> GpuSolver {
+        let arenas: [Arena; KINDS] = Default::default();
+        let (table_starts, sizes) = arrange_tables(&arenas);
         let config = Config {
             softening: settings.softening as f32,
             tolerance: (settings.tolerance as f32).max(TOLERANCE),
             round_tolerance: settings.round_tolerance as f32,
             time_step: settings.time_step.map_or(0.0, |dt| dt as f32),
             regularisation: layout_engine::cpu::REGULARISATION as f32,
-            variables: variables as u32,
-            islands: plan.islands.len() as u32,
-            zero: 0,
-            assembly_at: append(&mut tape, plan.assembly.iter().flat_map(|a| {
-                let [high, low] = widen(a.coefficient).map(f32::to_bits);
-                [a.row, high, low]
-            })),
-            updates_at: append(&mut tape, plan.updates.iter().flat_map(|[l, r, pivot]| [*l, *r, inverse_of(*pivot)])),
-            partials_at: append(&mut tape, plan.partials.iter().copied()),
-            substitutions_at: append(
-                &mut tape,
-                plan
-                    .substitutions
-                    .iter()
-                    .flat_map(|s| [s.variable, s.force, s.terms.start as u32, s.terms.end as u32]),
-            ),
-            terms_at: append(&mut tape, plan.terms.iter().flatten().copied()),
-            chunks_at: append(&mut tape, plan.chunks.iter().flat_map(|c| {
-                let [rows, variables] = [&c.rows, &c.variables].map(|range| [range.start as u32, range.end as u32]);
-                [c.island, rows[0], rows[1], variables[0], variables[1]]
-            })),
-            row_order_at: append(&mut tape, plan.row_order.iter().copied()),
-            variable_order_at: append(&mut tape, plan.variable_order.iter().copied()),
-            islands_at: append(&mut tape, island_words.into_iter()),
-            levels_at: append(&mut tape, levels.iter().flat_map(|level| [level.start as u32, level.end as u32])),
-            flow_order_at: append(&mut tape, plan.flow_order.iter().copied()),
-            awake_at: append(&mut tape, plan.islands.iter().map(|_| 0)),
             max_steps: settings.max_steps as u32,
-            row_island_at: append(&mut tape, plan.row_island.iter().copied()),
-            variable_island_at: append(&mut tape, plan.variable_island.iter().copied()),
-            items_at,
-            inverses_at: inverses_at as u32,
-            sums_at: sums_at as u32,
-            pad: [0; 2],
+            ..Config::zeroed()
         };
-
-        let (chunks, islands) = (plan.chunks.len(), plan.islands.len());
-        let mut schedule = vec![];
-        let mut ranges: Vec<u8> = vec![];
-        let mut schedule_phase = |phase, start: usize, items: usize| {
-            let offset = ranges.len();
-            ranges.extend(bytes_of(&[start as u32, items as u32]));
-            ranges.resize(offset + RANGE_STRIDE, 0);
-            schedule.push((phase, items, offset as u32));
-        };
-        schedule_phase(Phase::BeginBodies, 0, variables);
-        if !problem.flows.is_empty() {
-            schedule_phase(Phase::BreakLines, 0, problem.flows.len());
-        }
-        schedule_phase(Phase::Measure, 0, chunks);
-        for level in &plan.factor_levels {
-            schedule_phase(Phase::Factorise, level.start, level.len());
-        }
-        for level in &plan.substitution_levels {
-            schedule_phase(Phase::Substitute, level.start, level.len());
-        }
-        schedule_phase(Phase::FindSlopes, 0, chunks);
-        schedule_phase(Phase::AcceptExact, 0, islands);
-        for _ in 0..4 {
-            schedule_phase(Phase::Probe, 0, chunks);
-            schedule_phase(Phase::Narrow, 0, islands);
-        }
-        schedule_phase(Phase::MoveBodies, 0, chunks);
-        schedule_phase(Phase::Conclude, 0, islands);
-        schedule_phase(Phase::Advance, 0, 1);
-
-        let bodies = resting_bodies(problem, x);
-
-        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let upload = |label, contents: &[u8], usage| {
-            // Bindings must not be empty, so documents without text still get one element.
-            let contents = if contents.is_empty() { &[0; 16] } else { contents };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
-        };
-        let reserve = |label, size: usize| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.max(16) as u64,
-                usage: storage,
-                mapped_at_creation: false,
-            })
-        };
-        let range_buffer = upload("ranges", &ranges, wgpu::BufferUsages::UNIFORM);
-        let config_buffer =
-            upload("config", bytes_of(&config), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let uploaded_rows = gpu_rows(&problem.rows, config.softening);
-        let rows_buffer = upload("rows", cast_slice(&uploaded_rows), storage);
-        let row_states = reserve("row states", rows * size_of::<RowState>());
-        let plan_buffer = upload("plan", cast_slice(&tape), storage);
-        let values = reserve("factor", (sums_at + chunks * SUMS) * size_of::<Wide>());
-        let bodies = upload("geometry", cast_slice(&bodies), storage);
-        let flows = upload("flows", cast_slice(&flow_words), storage);
-        let flow_positions = reserve("flow positions", problem.flow_items.len() * 8);
-        let control = reserve("control", size_of::<Control>() + islands * size_of::<IslandState>());
-
-        let range_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: &range_buffer,
-            offset: 0,
-            size: wgpu::BufferSize::new(8),
+        let config_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("config"),
+            contents: bytes_of(&config),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let buffers = [
-            &config_buffer,
-            &rows_buffer,
-            &row_states,
-            &plan_buffer,
-            &values,
-            &bodies,
-            &flows,
-            &flow_positions,
-            &control,
-        ];
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: range_binding }];
-        entries.extend(buffers.iter().enumerate().map(|(i, buffer)| wgpu::BindGroupEntry {
-            binding: i as u32 + 1,
-            resource: buffer.as_entire_binding(),
-        }));
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("solver"),
-            layout: &pipelines.layout,
-            entries: &entries,
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("progress"),
+            size: size_of::<Control>() as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        GpuSolver {
-            uploaded_rows,
-            uploaded_flows: flow_words,
-            row_island: plan.row_island.clone(),
-            is_awake: vec![true; islands],
-            is_compact: plan.islands.iter().map(|island| island.is_compact).collect(),
-            plan: plan_buffer,
-            staging: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("progress"),
-                size: size_of::<Control>() as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            config,
-            config_buffer,
-            rows: rows_buffer,
-            row_states,
-            bodies,
-            flows,
-            flow_positions,
-            control,
-            bind_group,
-            schedule,
-            variable_count: variables,
-            row_count: rows,
-            flow_item_count: problem.flow_items.len(),
+        let buffers = create_buffers(device, sizes);
+        let bind_group = bind(device, pipelines, &create_ranges(device, &[0; 16]), &config_buffer, &buffers);
+        GpuSolver { slots: BTreeMap::new(), arenas, table_starts, buffers, staging, config, config_buffer, bind_group }
+    }
+
+    /// Uploads what an edit changed.
+    pub fn apply(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Pipelines,
+        parts: &Parts,
+        changes: &Changes,
+    ) {
+        for key in &changes.revalued {
+            let problem = &parts.parts[key].lowered.problem;
+            self.update(queue, *key, problem, &[0..problem.rows.len()]);
+        }
+        let upload = |key: &NodeId| {
+            let part = &parts.parts[key];
+            Upload { key: *key, problem: &part.lowered.problem, plan: &part.plan, x: &part.state.x }
+        };
+        let added: Vec<Upload> = changes.added.iter().map(upload).collect();
+        if !(changes.removed.is_empty() && added.is_empty()) {
+            self.edit(device, queue, pipelines, &changes.removed, &added);
         }
     }
 
-    pub fn encode_schedule(
+    /// Replaces parts. The others keep their place, geometry and remembered forces.
+    pub fn edit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Pipelines,
+        removed: &[NodeId],
+        added: &[Upload],
+    ) {
+        for key in removed {
+            let slot = self.slots.remove(key).expect("only uploaded parts can be removed");
+            for (arena, range) in self.arenas.iter_mut().zip(slot.ranges) {
+                arena.release(range);
+            }
+        }
+        let counts: Vec<[usize; KINDS]> = added.iter().map(|part| count_kinds(part.problem, part.plan)).collect();
+        // All new parts lie next to each other, so that each table is written once.
+        let totals: [usize; KINDS] = std::array::from_fn(|kind| counts.iter().map(|count| count[kind]).sum());
+        if self.arenas.iter().zip(totals).any(|(arena, total)| arena.find(total).is_none()) {
+            self.grow(device, queue, pipelines, totals);
+        }
+        let whole: [Range<usize>; KINDS] = std::array::from_fn(|kind| self.arenas[kind].allocate(totals[kind]));
+        let mut next: [usize; KINDS] = std::array::from_fn(|kind| whole[kind].start);
+        let mut words: [Vec<u32>; TABLES] = Default::default();
+        for (part, count) in added.iter().zip(counts) {
+            assert_eq!(part.x.len(), part.problem.initial.len(), "geometry belongs to another problem");
+            let ranges: [Range<usize>; KINDS] = std::array::from_fn(|kind| next[kind]..next[kind] + count[kind]);
+            next = std::array::from_fn(|kind| ranges[kind].end);
+            plan_words(part.plan, &ranges, &mut words);
+            let first = |kind: Kind| ranges[kind as usize].start as u32;
+            let rows = gpu_rows(&part.problem.rows, self.config.softening, first(Kind::Variables), first(Kind::Rows));
+            let (flows, flow_items) = flow_words(part.problem, &ranges);
+            words[Table::Rows as usize].extend_from_slice(cast_slice(&rows));
+            words[Table::Bodies as usize].extend_from_slice(cast_slice(&resting_bodies(part.problem, part.x)));
+            words[Table::Flows as usize].extend_from_slice(&flows);
+            words[Table::FlowItems as usize].extend_from_slice(&flow_items);
+            let phases = wide_phases(part.plan, &ranges);
+            let slot = Slot {
+                ranges,
+                rows,
+                row_island: part.plan.row_island.clone(),
+                flows,
+                flow_items,
+                is_awake: vec![true; part.plan.islands.len()],
+                is_compact: part.plan.islands.iter().map(|island| island.is_compact).collect(),
+                phases,
+            };
+            assert!(self.slots.insert(part.key, slot).is_none(), "part {} is uploaded twice", part.key);
+        }
+        for ((table, _, kind, _), words) in Table::ALL.iter().zip(&words).filter(|(_, words)| !words.is_empty()) {
+            self.write(queue, *table, whole[*kind as usize].start, words);
+        }
+        // Nothing is remembered from the parts that were here before.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let rows = whole[Kind::Rows as usize].clone();
+        let size = size_of::<RowState>();
+        encoder.clear_buffer(self.buffer(Buffer::RowStates), (rows.start * size) as u64, Some((rows.len() * size) as u64));
+        queue.submit([encoder.finish()]);
+    }
+
+    pub fn buffer(&self, buffer: Buffer) -> &wgpu::Buffer {
+        &self.buffers[buffer as usize]
+    }
+
+    /// Overwrites a table from the given record on.
+    pub fn write(&self, queue: &wgpu::Queue, table: Table, first: usize, words: &[u32]) {
+        let (_, buffer, _, size) = Table::ALL[table as usize];
+        let start = self.table_starts[table as usize] + first * size;
+        queue.write_buffer(self.buffer(buffer), start as u64 * 4, cast_slice(words));
+    }
+
+    /// Makes room for `more` of each kind and some edits after that. Everything keeps its number.
+    pub fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines, more: [usize; KINDS]) {
+        let (old_starts, old_buffers) = (self.table_starts, std::mem::take(&mut self.buffers));
+        let old_capacities = self.arenas.each_ref().map(|arena| arena.capacity);
+        for (arena, more) in self.arenas.iter_mut().zip(more) {
+            // Four edges belong to every node, so ranges of variables must start at a multiple of four.
+            arena.grow(((arena.capacity + more) * 5 / 4 + 256).next_multiple_of(4));
+        }
+        let sizes;
+        (self.table_starts, sizes) = arrange_tables(&self.arenas);
+        self.buffers = create_buffers(device, sizes);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for ((_, buffer, kind, words), (old, new)) in Table::ALL.iter().zip(old_starts.iter().zip(&self.table_starts)) {
+            let size = old_capacities[*kind as usize] * words;
+            if size > 0 {
+                let buffer = *buffer as usize;
+                let [old, new, size] = [*old, *new, size].map(|words| words as u64 * 4);
+                encoder.copy_buffer_to_buffer(&old_buffers[buffer], old, &self.buffers[buffer], new, size);
+            }
+        }
+        queue.submit([encoder.finish()]);
+
+        let start = |table: Table| self.table_starts[table as usize] as u32;
+        self.config = Config {
+            assembly_at: start(Table::Assembly),
+            updates_at: start(Table::Updates),
+            partials_at: start(Table::Partials),
+            substitutions_at: start(Table::Substitutions),
+            terms_at: start(Table::Terms),
+            chunks_at: start(Table::Chunks),
+            row_order_at: start(Table::RowOrder),
+            variable_order_at: start(Table::VariableOrder),
+            islands_at: start(Table::Islands),
+            variable_island_at: start(Table::VariableIsland),
+            items_at: start(Table::FlowItems),
+            // Values are pairs of words.
+            inverses_at: start(Table::Inverses) / 2,
+            sums_at: start(Table::Sums) / 2,
+            flow_order_at: start(Table::FlowOrder),
+            awake_at: start(Table::Awake),
+            levels_at: start(Table::Levels),
+            ..self.config
+        };
+        queue.write_buffer(&self.config_buffer, 0, bytes_of(&self.config));
+        // The phases of compact islands do not use their range.
+        self.bind_group = bind(device, pipelines, &create_ranges(device, &[0; 16]), &self.config_buffer, &self.buffers);
+    }
+
+    /// Records the phases as `(phase, items, uniform offset)`.
+    pub fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         pipelines: &Pipelines,
-        schedule: &[(Phase, usize, u32)],
+        bind_group: &wgpu::BindGroup,
+        phases: &[(Phase, usize, u32)],
         repeat: usize,
     ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         for _ in 0..repeat {
-            for (phase, items, offset) in schedule.iter().filter(|(_, items, _)| *items > 0) {
+            for (phase, items, offset) in phases.iter().filter(|(_, items, _)| *items > 0) {
                 let (_, _, workgroup) = Phase::ALL[*phase as usize];
                 pass.set_pipeline(&pipelines.phases[*phase as usize]);
-                pass.set_bind_group(0, &self.bind_group, &[*offset]);
+                pass.set_bind_group(0, bind_group, &[*offset]);
                 pass.dispatch_workgroups(items.div_ceil(workgroup) as u32, 1, 1);
             }
         }
@@ -519,84 +788,106 @@ impl GpuSolver {
         queue.write_buffer(&self.config_buffer, 0, bytes_of(&self.config));
     }
 
-    /// Uploads the given rows of a problem that has the same structure, and all line breaking input.
+    /// Uploads the given rows of a part that has the same structure, and all its line breaking input.
     /// Wakes the islands whose values differ from the last upload.
-    pub fn update(&mut self, queue: &wgpu::Queue, problem: &Problem, rows: &[Range<usize>]) {
-        assert_eq!(problem.rows.len(), self.row_count, "the structure changed, create a new solver");
+    pub fn update(&mut self, queue: &wgpu::Queue, key: NodeId, problem: &Problem, rows: &[Range<usize>]) {
+        let mut slot = self.slots.remove(&key).expect("the part has been uploaded");
+        assert_eq!(problem.rows.len(), slot.rows.len(), "the structure changed, replace the part");
+        let [first_variable, first_row] = [Kind::Variables, Kind::Rows].map(|kind| slot.base(kind));
         for range in rows {
-            let new = gpu_rows(&problem.rows[range.clone()], self.config.softening);
-            let old = &mut self.uploaded_rows[range.clone()];
+            let new = gpu_rows(&problem.rows[range.clone()], self.config.softening, first_variable, first_row);
+            let old = &mut slot.rows[range.clone()];
             let changed: Vec<usize> = (0..new.len()).filter(|i| bytes_of(&new[*i]) != bytes_of(&old[*i])).collect();
             for run in changed.chunk_by(|a, b| b - a < 64) {
                 let (first, last) = (run[0], run[run.len() - 1]);
-                let offset = (range.start + first) * size_of::<GpuRow>();
-                queue.write_buffer(&self.rows, offset as u64, cast_slice(&new[first..=last]));
+                let place = first_row as usize + range.start + first;
+                self.write(queue, Table::Rows, place, cast_slice(&new[first..=last]));
             }
             for row in changed {
-                self.is_awake[self.row_island[range.start + row] as usize] = true;
+                slot.is_awake[slot.row_island[range.start + row] as usize] = true;
             }
             old.copy_from_slice(&new);
         }
-        let flows = flow_tape(problem).0;
-        if flows != self.uploaded_flows {
-            queue.write_buffer(&self.flows, 0, cast_slice(&flows));
-            let items_at = self.config.items_at as usize;
+        let (flows, flow_items) = flow_words(problem, &slot.ranges);
+        if flows != slot.flows || flow_items != slot.flow_items {
+            self.write(queue, Table::Flows, slot.base(Kind::Flows) as usize, &flows);
+            self.write(queue, Table::FlowItems, slot.base(Kind::FlowItems) as usize, &flow_items);
             for (i, flow) in problem.flows.iter().enumerate() {
-                let head = i * 7..i * 7 + 7;
-                let items = items_at + flow.items.start * 5..items_at + flow.items.end * 5;
-                if [head, items].into_iter().any(|words| flows[words.clone()] != self.uploaded_flows[words]) {
-                    self.is_awake[self.row_island[flow.height_row as usize] as usize] = true;
+                let head = i * FLOW_WORDS..(i + 1) * FLOW_WORDS;
+                let items = flow.items.start * FLOW_ITEM_WORDS..flow.items.end * FLOW_ITEM_WORDS;
+                if flows[head.clone()] != slot.flows[head] || flow_items[items.clone()] != slot.flow_items[items] {
+                    slot.is_awake[slot.row_island[flow.height_row as usize] as usize] = true;
                 }
             }
-            self.uploaded_flows = flows;
+            (slot.flows, slot.flow_items) = (flows, flow_items);
         }
+        self.slots.insert(key, slot);
     }
 
-    /// Uploads which islands to solve. Returns how many are compact and whether there are others.
-    pub fn wake_islands(&mut self, queue: &wgpu::Queue) -> (usize, bool) {
+    /// Uploads which compact islands to solve and returns their number.
+    pub fn wake_islands(&mut self, queue: &wgpu::Queue) -> usize {
         if self.config.time_step > 0.0 {
-            self.is_awake.fill(true);
+            self.slots.values_mut().for_each(|slot| slot.is_awake.fill(true));
         }
-        let awake = (0..self.is_awake.len()).filter(|i| self.is_awake[*i]);
-        let (compact, others): (Vec<usize>, Vec<usize>) = awake.partition(|i| self.is_compact[*i]);
-        let list: Vec<u32> = compact.iter().map(|i| *i as u32).collect();
-        queue.write_buffer(&self.plan, self.config.awake_at as u64 * 4, cast_slice(&list));
-        let states: Vec<IslandState> = self
-            .is_awake
-            .iter()
-            .zip(&self.is_compact)
-            .map(|(awake, compact)| if *awake && !compact { IslandState::AWAKE } else { IslandState::ASLEEP })
+        let is_awake = |slot: &Slot, i: usize, is_compact: bool| slot.is_awake[i] && slot.is_compact[i] == is_compact;
+        let list: Vec<u32> = self
+            .slots
+            .values()
+            .flat_map(|slot| (0..slot.is_awake.len()).filter(|i| is_awake(slot, *i, true)).map(|i| slot.base(Kind::Islands) + i as u32))
             .collect();
-        if !others.is_empty() {
-            queue.write_buffer(&self.control, size_of::<Control>() as u64, cast_slice(&states));
+        self.write(queue, Table::Awake, 0, &list);
+        for slot in self.slots.values().filter(|slot| slot.is_wide_awake()) {
+            let states: Vec<IslandState> = (0..slot.is_awake.len())
+                .map(|i| if is_awake(slot, i, false) { IslandState::AWAKE } else { IslandState::ASLEEP })
+                .collect();
+            self.write(queue, Table::IslandStates, slot.base(Kind::Islands) as usize, cast_slice(&states));
         }
-        self.is_awake.fill(false);
-        (compact.len(), !others.is_empty())
+        list.len()
     }
 
     /// Solves all awake islands. Remembered forces and velocity carry over from the last solve.
     pub fn solve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines) -> Report {
-        let (compact, has_others) = self.wake_islands(queue);
+        let compact = self.wake_islands(queue);
+        let mut ranges: Vec<u8> = vec![];
+        let mut place = |phase: Phase, range: Range<usize>| {
+            let offset = ranges.len();
+            ranges.extend(bytes_of(&[range.start as u32, range.len() as u32]));
+            ranges.resize(offset + RANGE_STRIDE, 0);
+            (phase, range.len(), offset as u32)
+        };
+        let (mut starts, mut step) = (vec![], vec![]);
+        for slot in self.slots.values().filter(|slot| slot.is_wide_awake()) {
+            let mut phases = slot.phases.iter().map(|(phase, range)| place(*phase, range.clone()));
+            starts.extend(phases.next());
+            step.extend(phases);
+        }
+        step.push(place(Phase::Advance, 0..1));
+        let has_others = !starts.is_empty();
+
         let max_steps = self.config.max_steps as usize;
         let mut encoder = device.create_command_encoder(&Default::default());
-        // Neither phase uses its range, so any offset will do.
-        let start = [(Phase::Begin, TRACE_STEPS, 0), (Phase::Settle, compact, 0)];
-        self.encode_schedule(&mut encoder, pipelines, &start, 1);
-        if has_others {
-            self.encode_schedule(&mut encoder, pipelines, &self.schedule[..1], 1);
+        let begin = [(Phase::Begin, TRACE_STEPS, 0), (Phase::Settle, compact, 0)];
+        self.encode(&mut encoder, pipelines, &self.bind_group, &begin, 1);
+        let wide = has_others
+            .then(|| bind(device, pipelines, &create_ranges(device, &ranges), &self.config_buffer, &self.buffers));
+        if let Some(bind_group) = &wide {
+            self.encode(&mut encoder, pipelines, bind_group, &starts, 1);
         }
+        let solved: Vec<NodeId> =
+            self.slots.iter().filter(|(_, slot)| slot.is_awake.contains(&true)).map(|(key, _)| *key).collect();
+        self.slots.values_mut().for_each(|slot| slot.is_awake.fill(false));
         let mut encoded = 0;
         // Small edits settle in the first batch. Long solves should not wait for the CPU often.
         let mut batch = 4;
         loop {
-            if has_others {
+            if let Some(bind_group) = &wide {
                 let steps = batch.min(max_steps - encoded);
                 batch *= 2;
-                self.encode_schedule(&mut encoder, pipelines, &self.schedule[1..], steps);
+                self.encode(&mut encoder, pipelines, bind_group, &step, steps);
                 encoded += steps;
             }
             let size = size_of::<Control>() as u64;
-            encoder.copy_buffer_to_buffer(&self.control, 0, &self.staging, 0, size);
+            encoder.copy_buffer_to_buffer(self.buffer(Buffer::Control), 0, &self.staging, 0, size);
             queue.submit([encoder.finish()]);
             let control: Control = map(device, &self.staging)[0];
             if !has_others || control.done == 1 || encoded == max_steps {
@@ -607,34 +898,42 @@ impl GpuSolver {
                     .iter()
                     .map(|[movement, violation]| Step { movement: *movement as f64, violation: *violation as f64 })
                     .collect();
-                return Report { steps, converged: control.failed == 0 && (!has_others || control.done == 1) };
+                return Report { steps, converged: control.failed == 0 && (!has_others || control.done == 1), solved };
             }
             encoder = device.create_command_encoder(&Default::default());
         }
     }
 
-    /// Replaces the geometry, for example with the result of the reference solver.
-    pub fn write_geometry(&mut self, queue: &wgpu::Queue, problem: &Problem, x: &[f64], flow_positions: &[[f64; 2]]) {
-        assert_eq!(x.len(), self.variable_count, "geometry belongs to another problem");
-        self.is_awake.fill(true);
-        queue.write_buffer(&self.bodies, 0, cast_slice(&resting_bodies(problem, x)));
+    /// Replaces the geometry of a part, for example with the result of the reference solver.
+    pub fn write_geometry(
+        &mut self,
+        queue: &wgpu::Queue,
+        key: NodeId,
+        problem: &Problem,
+        x: &[f64],
+        flow_positions: &[[f64; 2]],
+    ) {
+        let slot = self.slots.get_mut(&key).expect("the part has been uploaded");
+        slot.is_awake.fill(true);
+        let [variables, items] = [Kind::Variables, Kind::FlowItems].map(|kind| slot.ranges[kind as usize].clone());
+        assert_eq!(x.len(), variables.len(), "geometry belongs to another problem");
+        self.write(queue, Table::Bodies, variables.start, cast_slice(&resting_bodies(problem, x)));
         let positions: Vec<[f32; 2]> = flow_positions.iter().map(|p| p.map(|v| v as f32)).collect();
-        queue.write_buffer(&self.flow_positions, 0, cast_slice(&positions));
+        self.write(queue, Table::FlowPositions, items.start, cast_slice(&positions));
     }
 
-    pub fn read_geometry(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f64> {
-        read::<Body>(device, queue, &self.bodies, self.variable_count).iter().map(|body| narrow(body.x)).collect()
-    }
-
-    pub fn read_forces(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f64> {
-        read::<RowState>(device, queue, &self.row_states, self.row_count).iter().map(|row| narrow(row.force)).collect()
-    }
-
-    pub fn read_flow_positions(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[f64; 2]> {
-        read::<[f32; 2]>(device, queue, &self.flow_positions, self.flow_item_count)
-            .iter()
-            .map(|position| position.map(f64::from))
-            .collect()
+    /// Geometry and row forces of the given parts.
+    pub fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, keys: &[NodeId]) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let ranges = |kind: Kind| keys.iter().map(|key| self.slots[key].ranges[kind as usize].clone()).collect::<Vec<_>>();
+        let (variables, rows) = (ranges(Kind::Variables), ranges(Kind::Rows));
+        let bodies = read_ranges::<Body>(device, queue, self.buffer(Buffer::Bodies), &variables);
+        let states = read_ranges::<RowState>(device, queue, self.buffer(Buffer::RowStates), &rows);
+        let mut x = bodies.iter().map(|body| narrow(body.x));
+        let mut forces = states.iter().map(|row| narrow(row.force));
+        let part = |(variables, rows): (Range<usize>, Range<usize>)| {
+            (x.by_ref().take(variables.len()).collect(), forces.by_ref().take(rows.len()).collect())
+        };
+        variables.into_iter().zip(rows).map(part).collect()
     }
 }
 
@@ -642,22 +941,47 @@ impl GpuSolver {
 pub struct Report {
     pub steps: Vec<Step>,
     pub converged: bool,
+    /// Parts that were not asleep.
+    pub solved: Vec<NodeId>,
 }
 
-/// Copies a buffer to the CPU and waits for it.
-pub fn read<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer, count: usize) -> Vec<T> {
+impl Report {
+    /// Adds what another solver did at the same time.
+    pub fn include(&mut self, steps: &[Step], converged: bool) {
+        self.converged &= converged;
+        self.steps.resize(self.steps.len().max(steps.len()), Step { movement: 0.0, violation: 0.0 });
+        for (all, step) in self.steps.iter_mut().zip(steps) {
+            all.movement = all.movement.max(step.movement);
+            all.violation = all.violation.max(step.violation);
+        }
+    }
+}
+
+/// Copies records of a buffer to the CPU, one range after the other, and waits for them.
+pub fn read_ranges<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &wgpu::Buffer,
+    ranges: &[Range<usize>],
+) -> Vec<T> {
+    let bytes = |count: usize| (count * size_of::<T>()) as u64;
+    let count: usize = ranges.iter().map(|range| range.len()).sum();
     if count == 0 {
         return vec![];
     }
-    let size = (count * size_of::<T>()) as u64;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
-        size,
+        size: bytes(count),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size);
+    let mut at = 0;
+    for run in ranges.chunk_by(|a, b| a.end == b.start) {
+        let (start, end) = (run[0].start, run[run.len() - 1].end);
+        encoder.copy_buffer_to_buffer(source, bytes(start), &staging, bytes(at), bytes(end - start));
+        at += end - start;
+    }
     queue.submit([encoder.finish()]);
     map(device, &staging)
 }

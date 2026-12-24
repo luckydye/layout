@@ -15,8 +15,9 @@ strict structure with free placement. This project asks:
 
 - One model is enough for rows, columns, wrapping, grids, free placement and text. They all compile to
   the same kind of constraint, and can be mixed in one design.
-- The cost of an edit follows what it touches, not the document. Resizing one card takes about 1 ms on
-  a board of 7,000 elements, and on one of 28,000.
+- The cost of an edit mostly follows what it touches, not the document. In the playground, resizing a
+  card takes about 1 ms on boards of 7,000 and of 28,000 elements. Adding, deleting or moving an element
+  takes 2 ms on the first and 6 ms on the second.
 - A GPU can solve this without giving up accuracy: it agrees with a double precision reference to
   0.0002 px in all nine example scenes.
 - Overflow is not solved yet. Where content does not fit, results can differ from CSS
@@ -67,9 +68,14 @@ text and wrapping containers are broken again at the start of a round.
 
 **Made for editing**
 
-- An edit compiles and uploads only the constraints around the element.
-- The factorisation schedule depends on structure only, so dragging and resizing reuse it. Islands of
-  equal structure, such as cards on a board, are planned once.
+- A document falls into *parts*: the trees below its top level elements, joined where a constraint
+  connects them. An edit compiles, plans, uploads, solves and draws only the parts it touches. This holds
+  for changes of structure too, such as adding, deleting and moving elements.
+- Every part has its own place in the GPU buffers. It can be replaced while all others keep their
+  geometry and forces.
+- Changing a value, such as the width of an element, compiles only the constraints around it.
+- The factorisation schedule depends on structure only, so dragging and resizing reuse it. Parts of
+  equal structure, such as cards on a board, share one.
 - New documents start from a rough two-pass layout. It saves most of the steps.
 
 ## Results
@@ -81,19 +87,30 @@ submitting to and waiting for the GPU.
 
 | Edit | Elements | Compile | Upload | Solve | Reference solver on the CPU |
 |---|--:|--:|--:|--:|--:|
-| Resize one card | 7,000 | 0.03 ms | 0.13 ms | 0.7 ms | 9.5 ms |
-| | 28,000 | 0.03 ms | 0.22 ms | 0.7 ms | 30.1 ms |
-| Resize every card | 7,000 | 6.4 ms | 2.0 ms | 3.0 ms | 14.6 ms |
-| | 28,000 | 23.1 ms | 3.1 ms | 11.0 ms | 71.4 ms |
+| Resize one card | 7,000 | 0.2 ms | 0.04 ms | 0.8 ms | < 0.1 ms |
+| | 28,000 | 0.7 ms | 0.06 ms | 1.3 ms | < 0.1 ms |
+| Add an element | 7,000 | 0.2 ms | 0.09 ms | 1.5 ms | 0.1 ms |
+| | 28,000 | 0.7 ms | 0.12 ms | 3.3 ms | 0.1 ms |
+| Delete an element | 7,000 | 0.2 ms | 0.06 ms | 0.8 ms | < 0.1 ms |
+| | 28,000 | 0.6 ms | 0.07 ms | 1.9 ms | < 0.1 ms |
+| Resize every card | 7,000 | 7.3 ms | 3.2 ms | 3.1 ms | 15.8 ms |
+| | 28,000 | 30.1 ms | 13.3 ms | 16.0 ms | 61.9 ms |
+
+Both solvers only see the parts that changed. For a single card that is so little work that the CPU is
+faster, and most of the GPU's time is waiting. What still grows with the document is finding out what
+changed, and copying the list of shapes to draw.
 
 **Solving from scratch.** Steps and time until every edge has settled.
 
 | Scene | Rows | CPU | GPU | Largest difference |
 |---|--:|--:|--:|--:|
-| Showcase (above) | 852 | 18 steps, 3.4 ms | 15 steps, 4.2 ms | < 0.0001 px |
-| Application | 533 | 43 steps, 3.3 ms | 38 steps, 5.2 ms | 0.0002 px |
-| Chain of 1,000 | 8,015 | 6 steps, 2.4 ms | 6 steps, 5.5 ms | < 0.0001 px |
-| Board of 1,000 cards | 65,000 | 10 steps, 53.7 ms | 8 steps, 4.5 ms | < 0.0001 px |
+| Showcase (above) | 852 | 18 steps, 2.8 ms | 15 steps, 4.0 ms | < 0.0001 px |
+| Application | 533 | 43 steps, 3.6 ms | 38 steps, 5.0 ms | 0.0002 px |
+| Chain of 1,000 | 8,015 | 6 steps, 2.3 ms | 6 steps, 4.7 ms | < 0.0001 px |
+| Board of 1,000 cards | 65,000 | 10 steps, 48.9 ms | 8 steps, 4 or 12 ms | < 0.0001 px |
+
+The large board takes about 4 ms in some runs and about 12 ms in most. We suspect the clock speed of the
+GPU, but have not confirmed it.
 
 The GPU pays off with many independent parts. A single small design is still faster on the CPU. The
 reference solver is written for clarity and runs on one thread, so it is no measure of what a tuned CPU
@@ -102,7 +119,7 @@ engine can do.
 ```sh
 cargo run --release -p layout-gpu --example convergence           # every scene on both solvers
 cargo run --release -p layout-gpu --example scaling -- board 1000 # edits by document size
-cargo test --release --no-fail-fast                               # GPU against CPU, engine against CSS
+cargo test --release --no-fail-fast                               # GPU against CPU, edits against starting over, engine against CSS
 ```
 
 ## Open problems
@@ -112,10 +129,10 @@ cargo test --release --no-fail-fast                               # GPU against 
   their container, and nearly all differ somewhere. With a single level of nesting, about four in five
   match. We know of two causes: the solver can stop while forces are still building up, and elements may
   get smaller than their padding.
-- **Structural edits.** Adding, removing or moving elements compiles and plans the whole document again
-  on the CPU. That takes longer than the solve on large documents.
+- **Large trees.** A part is compiled as a whole when its structure changes. With 1,000 cards inside one
+  frame instead of side by side, adding an element takes about 50 ms.
 - **More than one answer.** "Never overlap" moves elements in the direction that needs the least
-  movement, so the result depends on where they start.
+  movement, so the result depends on where they start. The same goes for contents that overflow.
 - **No comparison with a conventional engine's speed yet.** Only results are compared so far.
 - **Missing.** Growing and shrinking inside wrapping containers, bidirectional text, hyphenation, and a
   nested accessibility tree (focusable elements are exposed as a flat list).

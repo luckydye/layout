@@ -18,7 +18,7 @@ struct Instance {
     glyph: vec4<f32>,
     uv: vec4<f32>,
     node: u32,
-    // Instance index of the nearest clipping box, or NONE.
+    // How many instances before this one its nearest clipping box is. 0 if there is none.
     clip: u32,
     // Flow item that places the glyph, or NONE for a box.
     flow_item: u32,
@@ -68,9 +68,11 @@ fn coverage(distance: f32) -> f32 {
     return clamp(0.5 - distance * camera.zoom, 0.0, 1.0);
 }
 
-fn clip_coverage(world: vec2<f32>, first: u32) -> f32 {
+fn clip_coverage(world: vec2<f32>, index: u32) -> f32 {
     var visible = 1.0;
-    for (var clip = first; clip != NONE; clip = instances[clip].clip) {
+    var clip = index;
+    while instances[clip].clip != 0u {
+        clip -= instances[clip].clip;
         visible *= coverage(distance_to_box(world, rect_of(instances[clip].node), instances[clip].radius));
     }
     return visible;
@@ -119,7 +121,7 @@ fn vertex(@builtin(vertex_index) corner_index: u32, @builtin(instance_index) ind
     out.world = mix(rect.xy, rect.zw, corner);
     let ndc = (out.world * camera.zoom + camera.pan) / camera.size * 2.0 - 1.0;
     out.position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    out.uv = mix(instance.uv.xy, instance.uv.zw, corner);
+    out.uv = mix(instance.uv.xy, instance.uv.zw, corner) / vec2<f32>(textureDimensions(atlas));
     out.index = index;
     return out;
 }
@@ -149,7 +151,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             color += vec4(vec3(0.10, 0.07, 0.04), 1.0) * (0.16 * falloff * (1.0 - within));
         }
     }
-    return color * clip_coverage(in.world, instance.clip);
+    return color * clip_coverage(in.world, in.index);
 }
 
 // Removes the sharp backdrop, before `fragment` puts the blurred one in its place.
@@ -157,7 +159,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
 fn erase(in: Fragment) -> @location(0) vec4<f32> {
     let instance = instances[in.index];
     let within = coverage(distance_to_box(in.world, rect_of(instance.node), instance.radius));
-    return vec4(within * clip_coverage(in.world, instance.clip));
+    return vec4(within * clip_coverage(in.world, in.index));
 }
 
 // Covers the box and what its vertical blur reads above and below.
@@ -203,10 +205,15 @@ fn hit(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= camera.instances || instances[id.x].flow_item != NONE {
         return;
     }
-    for (var i = id.x; i != NONE; i = instances[i].clip) {
+    var i = id.x;
+    loop {
         if distance_to_box(camera.pointer, rect_of(instances[i].node), instances[i].radius) > 0.0 {
             return;
         }
+        if instances[i].clip == 0u {
+            break;
+        }
+        i -= instances[i].clip;
     }
     atomicMax(&topmost, id.x + 1u);
 }

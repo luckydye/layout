@@ -11,8 +11,6 @@ struct Config {
     round_tolerance: f32,
     time_step: f32,
     regularisation: f32,
-    variables: u32,
-    islands: u32,
     // Always 0. The compiler cannot know, so it cannot simplify rounding errors away.
     zero: u32,
     // Where each table starts, in words of `plan`, `flows` or `values`.
@@ -25,7 +23,6 @@ struct Config {
     row_order_at: u32,
     variable_order_at: u32,
     islands_at: u32,
-    row_island_at: u32,
     variable_island_at: u32,
     items_at: u32,
     inverses_at: u32,
@@ -34,8 +31,7 @@ struct Config {
     awake_at: u32,
     levels_at: u32,
     max_steps: u32,
-    pad_a: u32,
-    pad_b: u32,
+    pad: u32,
 }
 
 struct Row {
@@ -255,8 +251,9 @@ fn begin_body(i: u32) {
 // Compact islands do this themselves.
 @compute @workgroup_size(64)
 fn begin_bodies(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < range.count && plan[config.islands_at + plan[config.variable_island_at + id.x] * ISLAND_WORDS + 2u] == 0u {
-        begin_body(id.x);
+    let variable = range.start + id.x;
+    if id.x < range.count && plan[config.islands_at + plan[config.variable_island_at + variable] * ISLAND_WORDS + 2u] == 0u {
+        begin_body(variable);
     }
 }
 
@@ -280,11 +277,12 @@ fn break_lines(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= range.count {
         return;
     }
-    let island = control.islands[plan[config.variable_island_at + flows[id.x * 7u] * 4u]];
+    let flow = range.start + id.x;
+    let island = control.islands[plan[config.variable_island_at + flows[flow * 7u] * 4u]];
     if island.done == 1u || island.starts_round == 0u {
         return;
     }
-    place_items(id.x);
+    place_items(flow);
 }
 
 fn place_items(index: u32) {
@@ -354,7 +352,8 @@ fn measure_row(i: u32, remembers: bool) -> vec2<f32> {
 
 @compute @workgroup_size(64)
 fn measure(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let chunk = chunk_at(group.x);
+    let index = range.start + group.x;
+    let chunk = chunk_at(index);
     let island = control.islands[chunk.island];
     var worst = vec2(0.0);
     if island.done == 0u {
@@ -368,7 +367,7 @@ fn measure(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
         for (var i = 1u; i < LANES; i++) {
             worst = max(worst, lane_errors[i]);
         }
-        values[config.sums_at + group.x * SUMS + PROBES] = worst;
+        values[config.sums_at + index * SUMS + PROBES] = worst;
     }
 }
 
@@ -410,7 +409,7 @@ fn factorise_entry(index: u32) {
     }
     for (var i = plan[entry + 2u]; i < plan[entry + 3u]; i++) {
         let term = config.updates_at + i * 3u;
-        let scaled = multiply(values[plan[term + 1u]], values[plan[term + 2u]]);
+        let scaled = multiply(values[plan[term + 1u]], values[config.inverses_at + plan[term + 2u]]);
         value = add(value, -multiply(values[plan[term]], scaled));
     }
     values[index] = value;
@@ -466,7 +465,8 @@ fn find_slope(i: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn find_slopes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let chunk = chunk_at(group.x);
+    let index = range.start + group.x;
+    let chunk = chunk_at(index);
     var switches = 0u;
     if control.islands[chunk.island].done == 0u {
         for (var place = chunk.row + lane; place < chunk.row_end; place += LANES) {
@@ -479,22 +479,23 @@ fn find_slopes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocatio
         for (var i = 1u; i < LANES; i++) {
             switches |= lane_switches[i];
         }
-        values[config.sums_at + group.x * SUMS + PROBES + 2u] = wide(f32(switches));
+        values[config.sums_at + index * SUMS + PROBES + 2u] = wide(f32(switches));
     }
 }
 
 // The energy is quadratic while no row reaches or leaves a limit, so the whole step is exact.
 @compute @workgroup_size(64)
 fn accept_exact(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= range.count || control.islands[id.x].done == 1u {
+    let index = range.start + id.x;
+    if id.x >= range.count || control.islands[index].done == 1u {
         return;
     }
     var switches = 0.0;
-    for (var chunk = plan[config.islands_at + id.x * ISLAND_WORDS]; chunk < plan[config.islands_at + id.x * ISLAND_WORDS + 1u]; chunk++) {
+    for (var chunk = plan[config.islands_at + index * ISLAND_WORDS]; chunk < plan[config.islands_at + index * ISLAND_WORDS + 1u]; chunk++) {
         switches += values[config.sums_at + chunk * SUMS + PROBES + 2u].x;
     }
     if switches == 0.0 {
-        control.islands[id.x].low = control.islands[id.x].high;
+        control.islands[index].low = control.islands[index].high;
     }
 }
 
@@ -529,7 +530,8 @@ fn body_energy_slope(i: u32, length: Wide) -> Wide {
 // Slope of the energy along the step at every probed length.
 @compute @workgroup_size(16)
 fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) k: u32) {
-    let chunk = chunk_at(group.x);
+    let index = range.start + group.x;
+    let chunk = chunk_at(index);
     let island = control.islands[chunk.island];
     if island.done == 1u || island.low == island.high {
         return;
@@ -542,7 +544,7 @@ fn probe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     for (var place = chunk.variable; place < chunk.variable_end; place++) {
         sum = add(sum, body_energy_slope(variable_at(place), length));
     }
-    values[config.sums_at + group.x * SUMS + k] = sum;
+    values[config.sums_at + index * SUMS + k] = sum;
 }
 
 var<workgroup> lane_sums: array<f32, 16>;
@@ -550,12 +552,13 @@ var<workgroup> lane_sums: array<f32, 16>;
 // One workgroup per island, one lane per probed length.
 @compute @workgroup_size(16)
 fn narrow(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let island = control.islands[group.x];
+    let index = range.start + group.x;
+    let island = control.islands[index];
     let is_searching = island.done == 0u && island.low != island.high;
     var sum = wide(0.0);
     if is_searching {
-        let first = plan[config.islands_at + group.x * ISLAND_WORDS];
-        let end = plan[config.islands_at + group.x * ISLAND_WORDS + 1u];
+        let first = plan[config.islands_at + index * ISLAND_WORDS];
+        let end = plan[config.islands_at + index * ISLAND_WORDS + 1u];
         for (var chunk = first; chunk < end; chunk++) {
             sum = add(sum, values[config.sums_at + chunk * SUMS + lane]);
         }
@@ -565,7 +568,7 @@ fn narrow(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     if lane != 0u || !is_searching {
         return;
     }
-    control.islands[group.x] = narrow_search(island);
+    control.islands[index] = narrow_search(island);
 }
 
 // Reads the slope at every probed length from `lane_sums`.
@@ -600,7 +603,8 @@ fn move_body(i: u32, length: f32) -> f32 {
 
 @compute @workgroup_size(64)
 fn move_bodies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let chunk = chunk_at(group.x);
+    let index = range.start + group.x;
+    let chunk = chunk_at(index);
     let island = control.islands[chunk.island];
     var movement = 0.0;
     if island.done == 0u {
@@ -614,19 +618,20 @@ fn move_bodies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocatio
         for (var i = 1u; i < LANES; i++) {
             movement = max(movement, lane_movement[i]);
         }
-        values[config.sums_at + group.x * SUMS + PROBES + 1u] = wide(movement);
+        values[config.sums_at + index * SUMS + PROBES + 1u] = wide(movement);
     }
 }
 
 @compute @workgroup_size(64)
 fn conclude(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= range.count || control.islands[id.x].done == 1u {
+    let index = range.start + id.x;
+    if id.x >= range.count || control.islands[index].done == 1u {
         return;
     }
-    let island = control.islands[id.x];
+    let island = control.islands[index];
     var movement = 0.0;
     var errors = vec2(0.0);
-    for (var chunk = plan[config.islands_at + id.x * ISLAND_WORDS]; chunk < plan[config.islands_at + id.x * ISLAND_WORDS + 1u]; chunk++) {
+    for (var chunk = plan[config.islands_at + index * ISLAND_WORDS]; chunk < plan[config.islands_at + index * ISLAND_WORDS + 1u]; chunk++) {
         let sums = config.sums_at + chunk * SUMS + PROBES;
         errors = max(errors, values[sums]);
         movement = max(movement, values[sums + 1u].x);
@@ -635,7 +640,7 @@ fn conclude(@builtin(global_invocation_id) id: vec3<u32>) {
     if next.done == 0u {
         atomicAdd(&control.unsettled, 1u);
     }
-    control.islands[id.x] = next;
+    control.islands[index] = next;
 }
 
 fn conclude_step(island: Island, movement: f32, errors: vec2<f32>, step: u32) -> Island {
@@ -669,7 +674,8 @@ fn newton_search(island: Island, slope: f32, curvature: f32) -> Island {
     }
     let step = slope / curvature;
     // Any closer and rounding decides the sign of the slope. The next step makes up for the rest.
-    if next.high - next.low <= SEARCH_PRECISION * next.high || abs(step) <= SEARCH_PRECISION * island.length {
+    // Both can be zero when nothing moves, and then there is nothing to divide.
+    if slope == 0.0 || next.high - next.low <= SEARCH_PRECISION * next.high || abs(step) <= SEARCH_PRECISION * island.length {
         next.low = next.high;
         return next;
     }

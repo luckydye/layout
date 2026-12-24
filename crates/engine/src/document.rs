@@ -1,7 +1,8 @@
 //! The element tree: ownership, semantics and authored intent. It never contains resolved geometry.
 
 use crate::constraint::{Constraint, NodeId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
@@ -213,7 +214,8 @@ impl Element {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
-    pub elements: BTreeMap<NodeId, Element>,
+    /// Shared between copies of the document, so copying and comparing them is cheap.
+    pub elements: BTreeMap<NodeId, Arc<Element>>,
     pub roots: Vec<NodeId>,
     pub constraints: Vec<Constraint>,
     pub next_id: NodeId,
@@ -223,7 +225,7 @@ impl Document {
     pub fn add(&mut self, parent: Option<NodeId>, element: Element) -> NodeId {
         let id = self.next_id;
         self.next_id += 1;
-        self.elements.insert(id, Element { parent: None, children: vec![], ..element });
+        self.elements.insert(id, Arc::new(Element { parent: None, children: vec![], ..element }));
         self.attach(id, parent, None);
         id
     }
@@ -277,7 +279,26 @@ impl Document {
     }
 
     pub fn element_mut(&mut self, id: NodeId) -> &mut Element {
-        self.elements.get_mut(&id).unwrap_or_else(|| panic!("element {id} does not exist"))
+        Arc::make_mut(self.elements.get_mut(&id).unwrap_or_else(|| panic!("element {id} does not exist")))
+    }
+
+    pub fn root_of(&self, id: NodeId) -> NodeId {
+        self.element(id).parent.map_or(id, |parent| self.root_of(parent))
+    }
+
+    /// Roots, in either document, of all elements that differ from `other`.
+    pub fn changed_roots(&self, other: &Document) -> BTreeSet<NodeId> {
+        let differs = |a: &Document, b: &Document| {
+            let mut theirs = b.elements.iter().peekable();
+            let is_changed = |(id, element): (&NodeId, &Arc<Element>)| {
+                while theirs.next_if(|(their_id, _)| *their_id < id).is_some() {}
+                let same = theirs.next_if(|(their_id, _)| *their_id == id);
+                let is_same = same.is_some_and(|(_, their)| Arc::ptr_eq(element, their) || element == their);
+                (!is_same).then(|| a.root_of(*id))
+            };
+            a.elements.iter().filter_map(is_changed).collect::<BTreeSet<_>>()
+        };
+        differs(self, other).into_iter().chain(differs(other, self)).collect()
     }
 
     /// The element and its descendants, parents first.

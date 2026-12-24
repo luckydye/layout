@@ -5,7 +5,7 @@ use layout_engine::estimate::estimate;
 use layout_engine::lower::{FixedWidthShaper, lower};
 use layout_engine::plan::Plan;
 use layout_engine::scenes::scenes;
-use layout_gpu::solver::{GpuSolver, Pipelines};
+use layout_gpu::solver::{GpuSolver, Pipelines, Upload};
 use std::time::Instant;
 
 fn main() {
@@ -21,7 +21,10 @@ fn main() {
     // The first solve on a device also pays for its start-up.
     let warm_up = lower(&scenes()[0].1, &FixedWidthShaper).problem;
     let plan = Plan::new(&warm_up);
-    GpuSolver::new(&device, &pipelines, &warm_up, &plan, Settings::REST, &warm_up.initial).solve(&device, &queue, &pipelines);
+    let mut solver = GpuSolver::new(&device, &pipelines, Settings::REST);
+    let upload = Upload { key: 0, problem: &warm_up, plan: &plan, x: &warm_up.initial };
+    solver.edit(&device, &queue, &pipelines, &[], &[upload]);
+    solver.solve(&device, &queue, &pipelines);
 
     let filter = std::env::args().nth(1).unwrap_or_default();
     for (name, document) in scenes().into_iter().filter(|(name, _)| name.contains(&filter)) {
@@ -36,11 +39,13 @@ fn main() {
         let reference = solve(&problem, &plan, &mut State::at(&problem, start_at.clone()), Settings::REST);
         let cpu_time = start.elapsed();
 
-        let mut solver = GpuSolver::new(&device, &pipelines, &problem, &plan, Settings::REST, &start_at);
+        let mut solver = GpuSolver::new(&device, &pipelines, Settings::REST);
+        let upload = Upload { key: 0, problem: &problem, plan: &plan, x: &start_at };
+        solver.edit(&device, &queue, &pipelines, &[], &[upload]);
         let start = Instant::now();
         let report = solver.solve(&device, &queue, &pipelines);
         let gpu_time = start.elapsed();
-        let geometry = solver.read_geometry(&device, &queue);
+        let (geometry, _) = &solver.read(&device, &queue, &[0])[0];
 
         let elements = document.elements.len() * 4;
         let difference =

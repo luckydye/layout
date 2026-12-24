@@ -8,6 +8,7 @@ pub mod cpu;
 pub mod document;
 pub mod estimate;
 pub mod lower;
+pub mod parts;
 pub mod plan;
 pub mod problem;
 pub mod render_graph;

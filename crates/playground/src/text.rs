@@ -1,9 +1,12 @@
 //! Connects egui's fonts to the engine: word measurement and the glyph atlas.
 
+use crate::session::Gpu;
+use eframe::egui::epaint::text::Fonts;
 use eframe::egui::{Color32, Context, FontId};
+use eframe::wgpu;
 use layout_engine::lower::{Lowered, Shaper};
 use layout_engine::render_graph::{DrawItem, Paint};
-use layout_gpu::renderer::{Atlas, Glyph};
+use layout_gpu::renderer::{Atlas, Glyph, upload_atlas};
 
 /// Words are measured large and scaled down, so rounding to pixels does not affect layout.
 pub const MEASURE_SCALE: f32 = 4.0;
@@ -27,10 +30,44 @@ impl Shaper for EguiShaper<'_> {
     }
 }
 
-/// Rasterises every word at `scale` and returns glyphs per word, in world units, with their atlas.
-pub fn glyphs(ctx: &Context, items: &[DrawItem], lowered: &Lowered, scale: f32) -> (Vec<Vec<Glyph>>, Atlas) {
-    let mut words = vec![vec![]; lowered.words.len()];
-    ctx.fonts_mut(|fonts| {
+/// The glyphs of a document at one scale. Separate from the fonts of egui, which start over whenever
+/// their atlas fills up.
+pub struct Glyphs {
+    pub fonts: Fonts,
+    pub scale: f32,
+    pub pixels_per_point: f32,
+    pub atlas: wgpu::TextureView,
+}
+
+impl Glyphs {
+    pub fn new(ctx: &Context, gpu: &Gpu, scale: f32) -> Glyphs {
+        let mut fonts = ctx.fonts(|fonts| Fonts::new(*fonts.options(), fonts.definitions().clone()));
+        let atlas = upload(gpu, &mut fonts);
+        Glyphs { fonts, scale, pixels_per_point: ctx.pixels_per_point(), atlas }
+    }
+
+    pub fn is_sharp(&self, ctx: &Context, scale: f32) -> bool {
+        self.scale == scale && self.pixels_per_point == ctx.pixels_per_point()
+    }
+
+    /// Call before `words`. Returns whether all earlier glyphs became invalid.
+    pub fn prepare(&mut self, ctx: &Context, gpu: &Gpu, scale: f32) -> bool {
+        // `begin_pass` would start over above this, without telling.
+        let has_room = self.fonts.font_atlas_fill_ratio() <= 0.8;
+        if self.is_sharp(ctx, scale) && has_room {
+            // Forgets texts that are gone.
+            self.fonts.begin_pass(*self.fonts.options());
+            return false;
+        }
+        *self = Glyphs::new(ctx, gpu, scale);
+        true
+    }
+
+    /// Rasterises the words among `items`. Returns the glyphs of every word, in world units.
+    pub fn words(&mut self, items: &[DrawItem], lowered: &Lowered) -> Vec<Vec<Glyph>> {
+        let scale = self.scale;
+        let mut fonts = self.fonts.with_pixels_per_point(self.pixels_per_point);
+        let mut words = vec![vec![]; lowered.words.len()];
         for item in items {
             let Paint::Word { word, size, .. } = item.paint else { continue };
             let font = FontId::proportional(size * scale);
@@ -48,13 +85,21 @@ pub fn glyphs(ctx: &Context, items: &[DrawItem], lowered: &Lowered, scale: f32) 
                 }
             }
         }
-        let image = fonts.image();
-        let [width, height] = image.size;
-        for glyph in words.iter_mut().flatten() {
-            let [left, top, right, bottom] = glyph.uv;
-            glyph.uv = [left / width as f32, top / height as f32, right / width as f32, bottom / height as f32];
+        words
+    }
+
+    /// Uploads the atlas if glyphs were added to it.
+    pub fn refresh(&mut self, gpu: &Gpu) {
+        if self.fonts.font_image_delta().is_some() {
+            self.atlas = upload(gpu, &mut self.fonts);
         }
-        let coverage = image.pixels.iter().map(|pixel| pixel.a()).collect();
-        (words, Atlas { size: [width as u32, height as u32], coverage })
-    })
+    }
+}
+
+pub fn upload(gpu: &Gpu, fonts: &mut Fonts) -> wgpu::TextureView {
+    // The whole image is uploaded, so nothing is left to be reported as changed.
+    fonts.font_image_delta();
+    let image = fonts.image();
+    let coverage = image.pixels.iter().map(|pixel| pixel.a()).collect();
+    upload_atlas(&gpu.device, &gpu.queue, &Atlas { size: image.size.map(|side| side as u32), coverage })
 }
